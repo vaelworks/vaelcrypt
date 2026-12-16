@@ -163,7 +163,7 @@ bash -c 'touch "$SMOKE_MARKER"; exit 29'
             checked = {tool for call in tools.call_args_list for tool in call.args}
             self.assertEqual(checked, {"python3", "bash", "age", "age-keygen", "ssh-keygen",
                                        "7z", "setsid"})
-            run.assert_called_once_with("python3", "-c", "import sqlite3")
+            run.assert_not_called()
             tools.reset_mock()
             with patch.dict(os.environ, {"VAELCRYPT_TEST_7ZIP": "supplied-7zip"}):
                 acceptance.check_lane_tools("ntfs", "Windows", False)
@@ -176,87 +176,6 @@ bash -c 'touch "$SMOKE_MARKER"; exit 29'
                 with self.assertRaisesRegex(SystemExit, f"requires {missing} on PATH"):
                     acceptance.check_lane_tools("linux-btrfs", "Linux", False)
                 run.assert_not_called()
-
-    @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "requires Bash")
-    def test_changed_review_requires_replacement_queue_evidence(self):
-        script = (SCRIPTS / "document-headless-smoke.sh").read_text()
-        start, end = "\nrender changed 245\n", "\nrender tampered 245\n"
-        self.assertIn(start, script)
-        after_changed = script.split(start, 1)[1]
-        self.assertIn(end, after_changed)
-        # Run the real checkpoint with snapshots shaped like Rune's dump.
-        checkpoint = r"""
-set -euo pipefail
-work=$1
-docs=$1
-unexpected_output=$2
-render() {
-    if [[ "$1" == changed ]]; then
-        if [[ -n "$unexpected_output" ]]; then touch "$docs/$unexpected_output"; fi
-    else
-        touch "$work/next-render"
-    fi
-}
-render changed 245
-""" + after_changed.split(end, 1)[0] + end
-
-        def row(entry_id, name, *extra):
-            return {"key": f"entry-{entry_id}", "role": "group", "children": [
-                {"role": "label", "name": name},
-                {"key": f"remove-{entry_id}", "role": "button", "name": f"Remove {name}"},
-                *extra,
-            ]}
-
-        def queue(*rows):
-            return {"key": "queue-scroll", "role": "scroll-view", "children": list(rows)}
-
-        def tree(*children):
-            return json.dumps({
-                "elements": [{"key": "vaelcrypt", "role": "group"}],
-                "accessibility": {"role": "window", "children": list(children)},
-            })
-
-        replacement = row(1, "other.vcrypt")
-        original = row(0, "input.vcrypt")
-        clean = tree(queue(replacement))
-        stale = tree(queue(replacement), {"role": "button", "name": "Confirm export for this document"})
-        wrong_queue = "Changed-review Queue must contain only the replacement row"
-        wrong_filename = "Changed-review Queue must show other.vcrypt and no longer show input.vcrypt"
-        invalid_tree = "Invalid changed-review tree"
-        cases = {
-            "replacement-only": (clean, None),
-            "missing": (None, "Missing, unreadable or empty changed-review tree"),
-            "empty": ("", "Missing, unreadable or empty changed-review tree"),
-            "malformed": ('{"elements":[', invalid_tree),
-            "wrong-schema": ('{"elements":[{}],"accessibility":null}', invalid_tree),
-            "null-element": (clean.replace('{"key": "vaelcrypt", "role": "group"}', "null"), invalid_tree),
-            "oversized": (" " * (4 * 1024 * 1024) + clean, "snapshot exceeds 4 MiB"),
-            "unrelated-view": (tree({"role": "group", "children": [
-                {"role": "label", "name": "Appearance"},
-                {"role": "label", "name": "other.vcrypt"},
-            ]}), wrong_queue),
-            "original-only": (tree(queue(original)), wrong_queue),
-            "both-documents": (tree(queue(original, replacement)), wrong_queue),
-            "wrong-name": (tree(queue(row(1, "not-other.vcrypt"))), wrong_filename),
-            "original-label-remains": (tree(queue(row(1, "other.vcrypt", {
-                "role": "label", "name": "input.vcrypt",
-            }))), wrong_filename),
-            "stale": (stale, "An earlier review survived"),
-            "escaped-stale": (stale.replace("Confirm export", r"Confirm\u0020export"), "An earlier review survived"),
-            "input.vcrypt.age": (clean, "premature export: input.vcrypt.age"),
-            "other.vcrypt.age": (clean, "premature export: other.vcrypt.age"),
-        }
-        for name, (snapshot, diagnostic) in cases.items():
-            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
-                if snapshot is not None:
-                    Path(tmp, "changed-tree.json").write_text(snapshot, encoding="utf-8")
-                output = name if name.endswith(".age") else ""
-                result = subprocess.run(["bash", "-c", checkpoint, "guard-test", tmp, output],
-                                        capture_output=True, text=True)
-                self.assertEqual(result.returncode, 1 if diagnostic else 0, result.stderr)
-                self.assertEqual(Path(tmp, "next-render").exists(), diagnostic is None)
-                if diagnostic:
-                    self.assertIn(diagnostic, result.stderr)
 
 
 if __name__ == "__main__":

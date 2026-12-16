@@ -172,53 +172,37 @@ def cargo_test(*args, exact=None, ignored=False):
 
 def private_output(system):
     if system != "Linux":
-        cargo_test("-p", "vaelcrypt", "--test", "security",
+        cargo_test("-p", "vaelcrypt-cli", "--test", "security",
                    exact="private_output_fails_closed_before_writing_or_prompting")
     for package, harnesses in (
-        ("vaelcrypt-core", ("private_file_lifecycle",)),
-        ("vaelcrypt", ("private_files", "security")),
+        ("vaelcrypt-archive", ("private_file_lifecycle",)),
+        ("vaelcrypt-cli", ("private_files", "security")),
     ):
         for harness in harnesses:
             cargo_test("-p", package, "--features", PRIVATE, "--test", harness)
     if system != "Windows":
         # Unix-only unnamed staging and ACL/mode checks. Windows has its own
         # NTFS staging and DACL coverage in private_file_lifecycle.
-        cargo_test("-p", "vaelcrypt-core", "--features", PRIVATE, "--test", "private_output")
-    # Private core output alone does not enable the native Rune Queue.
-    cargo_test("-p", "vaelcrypt-ui", "--features", PRIVATE, "--bin", "vaelcrypt-ui")
+        cargo_test("-p", "vaelcrypt-archive", "--features", PRIVATE, "--test", "private_output")
 
 
 def native_archives_and_library():
     for package, harness in (
-        ("vaelcrypt-core", "portable_opt_out"),
-        ("vaelcrypt", "native_tree"),
+        ("vaelcrypt-archive", "portable_opt_out"),
+        ("vaelcrypt-cli", "native_tree"),
     ):
         cargo_test("-p", package, "--test", harness)
-    ui = ("-p", "vaelcrypt-ui", "--bin", "vaelcrypt-ui")
-    cargo_test(*ui, exact="tests::default_desktop_tree_adapter_refuses_before_source_or_progress")
     for package, harnesses in (
-        ("vaelcrypt-core", ("portable_tree", "portable_opt_out")),
-        ("vaelcrypt", ("native_tree",)),
+        ("vaelcrypt-archive", ("portable_tree", "portable_opt_out")),
+        ("vaelcrypt-cli", ("native_tree",)),
     ):
         for harness in harnesses:
             cargo_test("-p", package, "--features", ARCHIVE, "--test", harness)
-    cargo_test(*ui, "--features", ARCHIVE,
-               exact="tests::native_desktop_tree_worker_publishes_both_kinds_of_directory")
-
-    controls = "tests::portable_rune_controls_follow_its_own_features_not_core_unification"
-    cargo_test(*ui, exact=controls)
-    core = ",".join(f"vaelcrypt-core/{feature}" for feature in (LIBRARY, ARCHIVE, PRIVATE))
-    cargo_test("-p", "vaelcrypt-core", *ui, "--features", core, exact=controls)
-    cargo_test(*ui, "--features", LIBRARY, exact=controls)
-    cargo_test("-p", "vaelcrypt-core", "--features", LIBRARY, "--test", "portable_library")
-    cargo_test(
-        *ui, "--features", f"{LIBRARY},{ARCHIVE},{PRIVATE}",
-        exact="documents::tests::portable_documents_checked_worker_uses_default_and_explicit_parents_and_fences_plaintext",
-    )
+    cargo_test("-p", "vaelcrypt-archive", "--features", LIBRARY, "--test", "portable_library")
 
 
 def build_vcrypt(features):
-    command = ("cargo", "build", "--locked", "-p", "vaelcrypt", "--bin", "vcrypt",
+    command = ("cargo", "build", "--locked", "-p", "vaelcrypt-cli", "--bin", "vcrypt",
                "--features", features, "--message-format=json-render-diagnostics")
     print("+", subprocess.list2cmdline(command), flush=True)
     artifacts = []
@@ -235,12 +219,12 @@ def build_vcrypt(features):
 
 
 def document_and_terminal(system):
-    cli = ("-p", "vaelcrypt")
+    cli = ("-p", "vaelcrypt-cli")
     cargo_test(*cli, "--test", "document")
     if system != "Linux":
         cargo_test(*cli, "--test", "native_prompt_disabled")
         cargo_test(*cli, "--features", PRIVATE, "--test", "document")
-    cargo_test("-p", "vaelcrypt-core", "--features", PRIVATE, "--test", "document")
+    cargo_test("-p", "vaelcrypt-archive", "--features", PRIVATE, "--test", "document")
     if system == "Windows":
         for features in (PRIVATE, f"{PRIVATE},{PROMPTS}"):
             cargo_test(*cli, "--features", features, "--test", "native_console",
@@ -253,7 +237,6 @@ def document_and_terminal(system):
 
 
 def check_lane_tools(lane, system, private_only):
-    # The Linux Rune suite invokes ssh-keygen even in private-only mode.
     if system == "Linux" or (not private_only and lane != "windows-distinct-volumes"):
         require_tools("ssh-keygen")
     if private_only or lane == "windows-distinct-volumes":
@@ -264,8 +247,6 @@ def check_lane_tools(lane, system, private_only):
         require_tools("cc")
     elif lane == "linux-btrfs":
         require_tools("bash", "python3", "7z", "setsid")
-        # headless-smoke.sh also runs the synthetic vault PTY smoke.
-        run("python3", "-c", "import sqlite3")
     else:
         require_tools(os.environ.get("VAELCRYPT_TEST_7ZIP", "7z"))
 
@@ -333,18 +314,14 @@ def main():
     with tempfile.TemporaryDirectory(prefix="vaelcrypt-native-", dir=root) as scratch:
         set_fixture_environment(Path(scratch), system)
         if lane == "linux-btrfs":
-            # The rendered checks create the automatic Documents library
-            # beneath Cargo's output directory and require Btrfs there.
             os.environ["CARGO_TARGET_DIR"] = str(Path(scratch, "target"))
-            run("bash", "eng/scripts/headless-smoke.sh")
-            run("bash", "eng/scripts/document-headless-smoke.sh")
-            target = Path(scratch, "target", "debug")
-            run(sys.executable, "eng/scripts/keybook-stale-confirmation.py",
-                str(target / "vcrypt"), str(target / "vaelcrypt-ui"))
+            private_output(system)
+            if not args.private_only:
+                document_and_terminal(system)
         elif lane == "windows-distinct-volumes":
             for test, features in OTHER_VOLUMES.values():
-                cargo_test("-p", "vaelcrypt-ui", "--bin", "vaelcrypt-ui", "--features", features,
-                           exact=f"documents::tests::{test}", ignored=True)
+                cargo_test("-p", "vaelcrypt-archive", "--features", features,
+                           exact=test, ignored=True)
         else:
             private_output(system)
             if not args.private_only:

@@ -1,0 +1,24 @@
+[package]
+name = "vaelcrypt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+description = "High-level Vaelcrypt facade over file encryption, keybook, and safe archives"
+
+[features]
+experimental-private-output = ["vaelcrypt-archive/experimental-private-output"]
+experimental-library-output = ["vaelcrypt-archive/experimental-library-output"]
+experimental-archive-output = ["vaelcrypt-archive/experimental-archive-output"]
+
+[dependencies]
+neotales-crypto-file.workspace = true
+vaelcrypt-keybook.workspace = true
+vaelcrypt-archive.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true

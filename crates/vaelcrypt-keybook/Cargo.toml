@@ -1,0 +1,29 @@
+[package]
+name = "vaelcrypt-keybook"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+description = "SQLite recipient keybook, groups, sender policy, and forge key fetching"
+
+[features]
+default = ["forge-http"]
+forge-http = ["dep:ureq"]
+
+[dependencies]
+neotales-crypto-file.workspace = true
+rusqlite.workspace = true
+ureq = { workspace = true, optional = true }
+directories.workspace = true
+unicode-normalization.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs", "process"] }
+
+[lints]
+workspace = true
