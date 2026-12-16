@@ -9,10 +9,39 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
+libfuzzer-sys = "0.4"
 neotales-crypto-aesgcm = { path = "../crates/neotales-crypto-aesgcm" }
 neotales-crypto-aescbc = { path = "../crates/neotales-crypto-aescbc" }
 neotales-crypto-file = { path = "../crates/neotales-crypto-file" }
 vaelcrypt-archive = { path = "../crates/vaelcrypt-archive" }
+
+[[bin]]
+name = "vcrypt_header"
+path = "fuzz_targets/vcrypt_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vcrypt_open"
+path = "fuzz_targets/vcrypt_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "inspect_stream"
+path = "fuzz_targets/inspect_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ssh_pem_guard"
+path = "fuzz_targets/ssh_pem_guard.rs"
+test = false
+doc = false
+bench = false
 
 [workspace]
 members = ["."]
