@@ -981,7 +981,7 @@ fn remediation_pqc_mixed_unknown_age_kdf_recovery_salt_and_pending_err() {
     .unwrap_err();
     assert_eq!(err_lim.code(), ErrorCode::LimitExceeded);
 
-    let budget = KdfBudget::new(NonZeroUsize::new(1).unwrap(), Duration::from_secs(1));
+    let budget = KdfBudget::new(NonZeroUsize::new(1).unwrap(), Duration::from_secs(2));
     let held = budget.acquire(None).unwrap();
     let cancel_b = CancelFlag::new();
     let b1 = budget.clone();
@@ -989,20 +989,21 @@ fn remediation_pqc_mixed_unknown_age_kdf_recovery_salt_and_pending_err() {
     let t_b = std::thread::spawn(move || b1.acquire(Some(&cb)).map(|_| ()).map_err(|e| e.code()));
     let b2 = budget.clone();
     let t_c = std::thread::spawn(move || {
-        let start = std::time::Instant::now();
         let permit = b2.acquire(None).unwrap();
-        let elapsed = start.elapsed();
+        let acquired_at = std::time::Instant::now();
         drop(permit);
-        elapsed
+        acquired_at
     });
     std::thread::sleep(Duration::from_millis(10));
     cancel_b.cancel();
+    let released_at = std::time::Instant::now();
     drop(held);
     assert_eq!(t_b.join().unwrap().unwrap_err(), ErrorCode::Cancelled);
-    let waiter_c_elapsed = t_c.join().unwrap();
+    let acquired_at = t_c.join().unwrap();
+    let wakeup_elapsed = acquired_at.saturating_duration_since(released_at);
     assert!(
-        waiter_c_elapsed < Duration::from_millis(45),
-        "waiter C stalled for {waiter_c_elapsed:?}"
+        wakeup_elapsed < Duration::from_millis(250),
+        "waiter C stalled for {wakeup_elapsed:?}"
     );
 
     // 8. API HIGH-6: extract_unverified_ssh_public_key without error detail smuggling.

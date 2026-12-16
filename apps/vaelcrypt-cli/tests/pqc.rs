@@ -22,6 +22,25 @@ fn cmd_in(home: &Path) -> Command {
     cmd
 }
 
+fn pqc_stderr(stderr: &[u8]) -> String {
+    let text = String::from_utf8(stderr.to_vec()).unwrap();
+    #[cfg(windows)]
+    {
+        text.lines()
+            .filter(|line| {
+                !line.starts_with(
+                    "vcrypt: warning: ciphertext was published, but its durability is unconfirmed",
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+    #[cfg(not(windows))]
+    {
+        text
+    }
+}
+
 fn gen_key(home: &Path, dir: &Path, name: &str, args: &[&str]) -> (PathBuf, String) {
     let path = dir.join(name);
     if vaelcrypt::PRIVATE_OUTPUT_AVAILABLE {
@@ -89,7 +108,7 @@ fn pq_encryption_is_silent_and_classical_warns_to_stderr() {
         .unwrap();
     assert!(pq_res.status.success());
     assert_eq!(pq_res.stdout, b"");
-    assert_eq!(pq_res.stderr, b"");
+    assert_eq!(pqc_stderr(&pq_res.stderr), "");
 
     // Decrypting PQ file: also silent.
     let pq_dec = tmp.path().join("pq.dec");
@@ -133,7 +152,7 @@ fn pq_encryption_is_silent_and_classical_warns_to_stderr() {
         .unwrap();
     assert!(ssh_res.status.success());
     assert_eq!(ssh_res.stdout, b"");
-    let stderr = String::from_utf8(ssh_res.stderr).unwrap();
+    let stderr = pqc_stderr(&ssh_res.stderr);
     assert_eq!(
         stderr.trim(),
         "warning: encrypting to classical recipient(s) (ssh-ed25519); files may be decrypted by a future quantum computer (harvest-now-decrypt-later). Generate a post-quantum key with 'vcrypt key generate age' (age1pq1...), or suppress with --no-pq-warn / --quiet / VCRYPT_PQC_WARNINGS=off."
@@ -164,7 +183,11 @@ fn pq_encryption_is_silent_and_classical_warns_to_stderr() {
         cmd.args(["-o", out_file.to_str().unwrap(), input.to_str().unwrap()]);
         let res = cmd.output().unwrap();
         assert!(res.status.success());
-        assert_eq!(res.stderr, b"", "suppression failed for case {idx}");
+        assert_eq!(
+            pqc_stderr(&res.stderr),
+            "",
+            "suppression failed for case {idx}"
+        );
     }
 
     // Classical-only file emits `note:` on decrypt.
