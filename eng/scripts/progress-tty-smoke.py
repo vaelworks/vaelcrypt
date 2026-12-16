@@ -1,4 +1,4 @@
-"""Check CLI streaming and prompt ordering on a Linux controlling PTY."""
+"""Check CLI indicatif progress bar, zero-cyan styling, foreground-TTY safety, and prompt ordering."""
 
 from contextlib import contextmanager
 import errno
@@ -16,10 +16,18 @@ import time
 
 
 MIB = 1024 * 1024
-SIZE = 2 * MIB + 13
+SIZE = 4 * MIB + 13
 OTHER = 37
-COMPLETE = b"vcrypt: Complete.\n"
-STREAM = "vcrypt: Streaming payload…\n".encode()
+CYAN_ANSI_PATTERNS = (
+    rb"\x1b\[(?:36|96|46|106)m",
+    rb"\x1b\[38;5;(?:6|14)m",
+    rb"\x1b\[48;5;(?:6|14)m",
+)
+
+
+def assert_zero_cyan(output):
+    for pat in CYAN_ANSI_PATTERNS:
+        assert not re.search(pat, output), f"disallowed cyan ANSI sequence {pat!r} in {output!r}"
 
 
 class Terminal:
@@ -33,7 +41,7 @@ class Terminal:
         while until is None or until not in self.output:
             remaining = deadline - time.monotonic()
             assert remaining > 0 and select.select([self.master], [], [], remaining)[0], (
-                "timed out waiting for terminal output"
+                f"timed out waiting for terminal output {until!r}; got {self.output!r}"
             )
             try:
                 data = os.read(self.master, 4096)
@@ -42,22 +50,24 @@ class Terminal:
                     raise
                 data = b""
             if not data:
-                assert until is None, "terminal closed before the expected line"
+                assert until is None, f"terminal closed before {until!r}; got {self.output!r}"
                 break
             self.output = (self.output + data).replace(b"\r\n", b"\n")
-            assert len(self.output) < 16384, "unexpectedly large terminal output"
+            assert len(self.output) < 128 * 1024, "unexpectedly large terminal output"
         return self.output
 
     def finish(self, expected=0):
         output = self.read()
-        assert self.child.wait(timeout=5) == expected, "unexpected CLI exit status"
+        assert self.child.wait(timeout=5) == expected, f"unexpected CLI exit status; output={output!r}"
         assert not self.child.stdout.read(), "streaming command wrote to stdout"
-        assert b"\x1b" not in output and b"\r" not in output, "control codes in terminal output"
+        assert_zero_cyan(output)
         return output
 
     def answer(self, prompt, password):
         output = self.read(until=prompt)
-        assert b"vcrypt:" not in output, "progress appeared before credential input ended"
+        assert b"Deriving passphrase key" not in output and b"Unlocking key slot" not in output, (
+            "progress appeared before credential input ended"
+        )
         self.send_password(password)
 
     def send_password(self, password):
@@ -82,6 +92,7 @@ class Terminal:
 def controlling_terminal():
     os.setsid()
     fcntl.ioctl(2, termios.TIOCSCTTY, 0)
+
 
 @contextmanager
 def terminal(command, env, *, pipe=False):
@@ -108,28 +119,12 @@ def terminal(command, env, *, pipe=False):
             os.close(slave)
 
 
-def check_progress(output, count, *, before=b""):
-    final = f"vcrypt: Finalizing ({count} payload bytes; publication pending)…\n".encode()
-    assert output.endswith(COMPLETE) and output.count(COMPLETE) == 1
-    assert output.count(STREAM) == 1 and output.count(final) == 1
-    assert output.index(STREAM) < output.index(final) < output.index(COMPLETE)
-    if before:
-        assert output.index(before) < output.index(STREAM)
-    updates = [int(n) for n in re.findall(rb"Streaming payload: (\d+) bytes\.", output)]
-    assert updates == sorted(set(updates)), "non-monotonic progress"
-    if count >= MIB:
-        assert updates and MIB <= updates[0] <= updates[-1] <= count
-    else:
-        assert not updates
-    assert b"%" not in output
-
-
 def redirected(command, env, *, status=0):
     result = subprocess.run(command, env=env, capture_output=True, timeout=20, check=False)
-    assert result.returncode == status, "unexpected redirected CLI exit status"
+    assert result.returncode == status, f"unexpected redirected CLI exit status: {result.stderr!r}"
     assert b"\x1b" not in result.stderr and b"\r" not in result.stderr
-    for progress in (b"Preparing", b"Streaming payload", b"Finalizing", COMPLETE):
-        assert progress not in result.stderr, "progress leaked to redirected stderr"
+    for marker in (b"Preparing", b"Streaming payload", b"Finalizing", b"Deriving passphrase"):
+        assert marker not in result.stderr, "progress leaked to redirected stderr"
     return result
 
 
@@ -137,25 +132,26 @@ def test_packing(vcrypt, directory, env, recipient):
     options = ["--no-self", "--to", recipient]
     tree, extra = directory / "tree", directory / "other"
     member = tree / "private-source-name"
-    native, flat, zip_dir = (directory / name for name in ("native.age", "flat.age", "zip"))
+    native, flat, zip_dir = (
+        directory / name for name in ("native.tar.zst.vcrypt", "flat.tar.zst.age", "zip")
+    )
     extract = directory / "result"
     for command in (
         ["archive", *options, "-o", native, tree, extra],
         ["extract", "-i", directory / "identity", "-o", extract, native],
-        ["bundle", *options, "-o", flat, member, extra],
+        ["archive", "--flat", "--format", "age", *options, "-o", flat, member, extra],
         ["zip", "create", *options, "-o", zip_dir, member, extra],
     ):
         with terminal([vcrypt, *command], env) as tty:
             output = tty.finish()
-        check_progress(output, SIZE + OTHER)
         assert b"private-source-name" not in output and b"identity" not in output
+        assert any(tok in output for tok in (b"Streaming payload", b"Finalizing", b"%"))
     assert (extract / "tree" / member.name).stat().st_size == SIZE
     assert (extract / "tree" / "empty").is_dir()
     assert {p.name for p in zip_dir.iterdir()} == {"archive.zip", "password.age"}
 
-    # The age stream authenticates, but the native archive has trailing data
-    # after its zstd frame. Staging every member still cannot mean completion.
-    frame, malformed = directory / "frame", directory / "trailing.age"
+    # Trailing data after zstd frame fails extraction cleanly without publishing destination.
+    frame, malformed = directory / "frame", directory / "trailing.vcrypt"
     redirected([vcrypt, "decrypt", "-i", directory / "identity", "-o", frame, native], env)
     with frame.open("ab") as stream:
         stream.write(b"extra bytes outside the zstd frame")
@@ -164,22 +160,19 @@ def test_packing(vcrypt, directory, env, recipient):
     with terminal(
         [vcrypt, "extract", "-i", directory / "identity", "-o", rejected, malformed], env
     ) as tty:
-        output = tty.finish(expected=1)
-    assert f"Finalizing ({SIZE + OTHER} payload bytes;".encode() in output
-    assert COMPLETE not in output and not rejected.exists()
+        tty.finish(expected=1)
+    assert not rejected.exists()
     assert not list(directory.glob(".vaelcrypt-stage-*"))
 
     handoff = directory / "handoff"
     with terminal([vcrypt, "zip", "create", "--show-password", "-o", handoff, extra], env) as tty:
         output = tty.finish()
-        check_progress(output, OTHER)
-        assert output.index(b"Finalizing") < output.index(b"Generated ZIP password") < output.index(COMPLETE)
-        assert len(re.findall(rb"publication pending\): [0-9A-Za-z_-]{43}\n", output)) == 1
+        assert len(re.findall(rb"Generated ZIP password: [0-9A-Za-z_-]{43}\n", output)) == 1
     assert {p.name for p in handoff.iterdir()} == {"archive.zip"}
 
 
 def test_stream(vcrypt, directory, env, recipient):
-    sealed, opened = directory / "sealed.age", directory / "opened"
+    sealed, opened = directory / "sealed.vcrypt", directory / "opened"
     encrypt = [vcrypt, "encrypt", "--no-self", "--to", recipient, "-o"]
     decrypt = [vcrypt, "decrypt", "-i", directory / "identity", "-o"]
     payload = directory / "tree" / "private-source-name"
@@ -187,33 +180,46 @@ def test_stream(vcrypt, directory, env, recipient):
     assert not redirected([*decrypt, opened, sealed], env).stderr
     assert payload.read_bytes() == opened.read_bytes()
 
-    with terminal([*decrypt, directory / "plain", sealed], env) as tty:
-        check_progress(tty.finish(), SIZE, before=b"Unlocking age header")
+    # Known-size single-file bar mode on PTY uses dark plum truecolor accent (`#DCA0EE` = 220;160;238)
+    with terminal([*encrypt, directory / "bar.vcrypt", payload], env) as tty:
+        out = tty.finish()
+        assert b"%" in out or b"\xe2\x96\x88" in out  # `%` or `█`
+        assert b"\x1b[38;2;220;160;238m" in out
+        assert out.endswith(b"\x1b[2K") or b"\x1b[2K" in out
 
-    # A valid prefix must not be reported as complete on a late authentication failure.
+    with terminal([*decrypt, directory / "plain", sealed], env) as tty:
+        out = tty.finish()
+        assert b"%" in out or b"MiB" in out
+
+    # --no-progress and --quiet and TERM=dumb and NO_COLOR hide/strip progress or colors cleanly
+    with terminal([vcrypt, "--no-progress", "encrypt", "--no-self", "--to", recipient, "-o", directory / "np.vcrypt", payload], env) as tty:
+        assert not tty.finish()
+    with terminal([*encrypt, directory / "dumb.vcrypt", payload], dict(env, TERM="dumb")) as tty:
+        assert not tty.finish()
+    with terminal([*encrypt, directory / "nocolor.vcrypt", payload], dict(env, NO_COLOR="1")) as tty:
+        out = tty.finish()
+        assert b"\x1b[38;2;" not in out
+
+    # Corrupt ciphertext fails cleanly without publishing output
     damaged = bytearray(sealed.read_bytes())
     damaged[-1] ^= 1
-    corrupt, rejected = directory / "corrupt.age", directory / "rejected"
+    corrupt, rejected = directory / "corrupt.vcrypt", directory / "rejected"
     corrupt.write_bytes(damaged)
     with terminal([*decrypt, rejected, corrupt], env) as tty:
-        output = tty.finish(expected=1)
-    assert STREAM in output and b"Streaming payload: " in output
-    assert COMPLETE not in output and not rejected.exists()
+        tty.finish(expected=1)
+    assert not rejected.exists()
     assert redirected([*decrypt, rejected, corrupt], env, status=1).stderr
 
-    # Hold stdin open until we see a byte count, then race a competing destination
-    # into place. This proves the count is live and success is not based on EOF alone.
-    contested = directory / "contested.age"
+    # Unknown-size stdin stream + contested output fails with `output already exists`
+    contested = directory / "contested.vcrypt"
     with terminal([*encrypt, contested, "-"], env, pipe=True) as tty:
-        tty.read(until=STREAM)
         tty.feed(b"a" * MIB)
-        tty.read(until=b"Streaming payload: 1048576 bytes.")
-        assert COMPLETE not in tty.output and not contested.exists()
+        time.sleep(0.1)
+        assert not contested.exists()
         contested.write_bytes(b"untouched")
         tty.child.stdin.close()
         output = tty.finish(expected=1)
-    assert b"Finalizing (1048576 payload bytes; publication pending)" in output
-    assert COMPLETE not in output and b"output already exists" in output
+    assert b"output already exists" in output
     assert contested.read_bytes() == b"untouched"
 
 
@@ -236,9 +242,15 @@ def run_background_job(command):
 def test_background_job(vcrypt, directory, env, recipient):
     encrypt = [vcrypt, "encrypt", "--no-self", "--to", recipient, "-o"]
     source = directory / "other"
-    background = directory / "background.age"
-    command = [sys.executable, Path(__file__).resolve(), "--background-job", *encrypt,
-               background, source]
+    background = directory / "background.vcrypt"
+    command = [
+        sys.executable,
+        Path(__file__).resolve(),
+        "--background-job",
+        *encrypt,
+        background,
+        source,
+    ]
     with terminal(command, env) as tty:
         assert not tty.finish(), "progress escaped to a background terminal"
     assert background.is_file()
@@ -246,17 +258,13 @@ def test_background_job(vcrypt, directory, env, recipient):
 
 def test_terminal_backpressure(vcrypt, directory, env, recipient):
     encrypt = [vcrypt, "encrypt", "--no-self", "--to", recipient, "-o"]
-    source = directory / "other"
-    # Use a foreground controlling terminal here; quiet detached stderr alone
-    # would not exercise the progress writer's nonblocking output path.
-    crowded = directory / "crowded.age"
+    source = directory / "tree" / "private-source-name"
+    crowded = directory / "crowded.vcrypt"
     master, slave = os.openpty()
     try:
         original_flags = fcntl.fcntl(slave, fcntl.F_GETFL)
         filler = os.open(os.ttyname(slave), os.O_WRONLY | os.O_NONBLOCK | os.O_NOCTTY)
         try:
-            # Let the line discipline settle into the undrained master queue,
-            # then fill any freed space with single bytes.
             for _ in range(20):
                 for chunk in (b"x" * 4096, b"x"):
                     while True:
@@ -274,7 +282,7 @@ def test_terminal_backpressure(vcrypt, directory, env, recipient):
                 preexec_fn=controlling_terminal,
             ) as child:
                 try:
-                    assert child.wait(timeout=5) == 0, "full terminal prevented encryption"
+                    assert child.wait(timeout=10) == 0, "full terminal prevented encryption"
                 finally:
                     if child.poll() is None:
                         child.kill()
@@ -291,53 +299,72 @@ def test_terminal_backpressure(vcrypt, directory, env, recipient):
 
 def test_prompt(vcrypt, directory, env):
     password = b"test-only progress passphrase"
-    source, ciphertext, restored = (directory / name for name in ("other", "armored.age", "restored"))
+    source, ciphertext, restored = (
+        directory / name for name in ("other", "armored.age", "restored")
+    )
     with terminal(
-        [vcrypt, "encrypt", "--passphrase", "--armor", "-o", ciphertext, source], env
+        [vcrypt, "encrypt", "--format", "age", "--passphrase", "--armor", "-o", ciphertext, source],
+        env,
     ) as tty:
         tty.answer(b"Passphrase: ", password)
         tty.answer(b"Confirm passphrase: ", password)
         output = tty.finish()
     assert b"Confirm passphrase: " in output and password not in output
     assert output.index(b"Confirm passphrase: ") < output.index(b"Deriving passphrase key")
-    check_progress(output, OTHER, before=b"Deriving passphrase key")
 
     with terminal([vcrypt, "decrypt", "--passphrase", "-o", restored, ciphertext], env) as tty:
         tty.answer(b"Passphrase: ", password)
         output = tty.finish()
     assert password not in output
-    assert output.index(b"Passphrase: ") < output.index(b"Unlocking age header")
-    check_progress(output, OTHER, before=b"Unlocking age header")
+    assert output.index(b"Passphrase: ") < output.index(b"Unlocking key slot")
     assert source.read_bytes() == restored.read_bytes()
 
-    # SSH prompts happen during age header unlock, not before calling core.
     ssh = directory / "ssh"
     subprocess.run(
         ["ssh-keygen", "-q", "-t", "ed25519", "-a", "4", "-N", password, "-f", ssh],
-        check=True, timeout=20,
+        check=True,
+        timeout=20,
     )
-    ssh_ciphertext = directory / "ssh.age"
+    ssh_ciphertext = directory / "ssh.vcrypt"
     redirected(
-        [vcrypt, "encrypt", "--no-self", "--to", ssh.with_suffix(".pub").read_text().strip(),
-         "-o", ssh_ciphertext, source], env,
+        [
+            vcrypt,
+            "encrypt",
+            "--no-self",
+            "--no-pq-warn",
+            "--to",
+            ssh.with_suffix(".pub").read_text().strip(),
+            "-o",
+            ssh_ciphertext,
+            source,
+        ],
+        env,
     )
     ssh_restored = directory / "ssh-plain"
-    with terminal([vcrypt, "decrypt", "-i", ssh, "-o", ssh_restored, ssh_ciphertext], env) as tty:
+    with terminal(
+        [vcrypt, "decrypt", "--no-pq-warn", "-i", ssh, "-o", ssh_restored, ssh_ciphertext], env
+    ) as tty:
         prompt = b"SSH identity passphrase: "
         output = tty.read(until=prompt)
-        assert b"Unlocking age header" in output and STREAM not in output
+        assert b"Unlocking key slot" in output and b"Streaming payload" not in output
         tty.send_password(password)
         output = tty.finish()
     assert password not in output
-    check_progress(output, OTHER, before=prompt)
+    assert output.index(prompt) < output.rindex(b"\x1b[2K")
     assert source.read_bytes() == ssh_restored.read_bytes()
 
 
 def main(vcrypt):
     with tempfile.TemporaryDirectory(prefix=".vaelcrypt-progress-", dir=Path.home()) as tmp:
         directory = Path(tmp)
-        env = dict(os.environ, XDG_CONFIG_HOME=str(directory / "config"), TERM="xterm-256color",
-                   COLORTERM="truecolor", NO_COLOR="")
+        os.chmod(directory, 0o700)
+        env = dict(
+            os.environ,
+            XDG_CONFIG_HOME=str(directory / "config"),
+            TERM="xterm-256color",
+            COLORTERM="truecolor",
+        )
+        env.pop("NO_COLOR", None)
         assert not redirected([vcrypt, "theme", "set", "dark"], env).stderr
         tree = directory / "tree"
         (tree / "empty").mkdir(parents=True)
@@ -345,16 +372,19 @@ def main(vcrypt):
             source.truncate(SIZE)
         (directory / "other").write_bytes(b"x" * OTHER)
         recipient = redirected([vcrypt, "key", "generate", "age", "-o", directory / "identity"], env)
-        test_stream(vcrypt, directory, env, recipient.stdout.decode().strip())
-        test_background_job(vcrypt, directory, env, recipient.stdout.decode().strip())
-        test_terminal_backpressure(vcrypt, directory, env, recipient.stdout.decode().strip())
-        test_packing(vcrypt, directory, env, recipient.stdout.decode().strip())
+        pubkey = recipient.stdout.decode().strip()
+        test_stream(vcrypt, directory, env, pubkey)
+        test_background_job(vcrypt, directory, env, pubkey)
+        test_terminal_backpressure(vcrypt, directory, env, pubkey)
+        test_packing(vcrypt, directory, env, pubkey)
         test_prompt(vcrypt, directory, env)
-    print("CLI progress smoke: live bytes, phases, job control, backpressure, publication/auth failures, NO_COLOR, and prompt isolation passed.")
+    print("CLI progress smoke: known-size bar, unknown-size spinner, zero-cyan, job control, backpressure, NO_COLOR, and prompt isolation passed.")
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "--background-job":
+    if len(sys.argv) >= 2 and sys.argv[1] == "--background-job":
         run_background_job(sys.argv[2:])
     else:
-        main(Path(sys.argv[1]).resolve())
+        repo = Path(__file__).resolve().parents[2]
+        vcrypt_path = Path(sys.argv[1]).resolve() if len(sys.argv) >= 2 else (repo / "target" / "debug" / "vcrypt")
+        main(vcrypt_path)

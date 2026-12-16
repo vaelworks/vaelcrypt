@@ -1,0 +1,308 @@
+//! Post-quantum warning and fail-closed enforcement tests.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use tempfile::TempDir;
+
+const VCRYPT: &str = env!("CARGO_BIN_EXE_vcrypt");
+
+fn cmd_in(home: &Path) -> Command {
+    let mut cmd = Command::new(VCRYPT);
+    cmd.env("XDG_CONFIG_HOME", home.join("config"))
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env("HOME", home)
+        .env_remove("VCRYPT_PQC_REQUIRED")
+        .env_remove("VCRYPT_PQC_WARNINGS")
+        .env_remove("AGE_PQC_REQUIRED")
+        .env_remove("AGE_PQC_WARNINGS");
+    cmd
+}
+
+fn gen_key(home: &Path, dir: &Path, name: &str, args: &[&str]) -> (PathBuf, String) {
+    let path = dir.join(name);
+    let mut cmd = cmd_in(home);
+    cmd.args(["key", "generate"])
+        .args(args)
+        .args(["-o", path.to_str().unwrap()]);
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let pubkey = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+    (path, pubkey)
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pq_encryption_is_silent_and_classical_warns_to_stderr() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+
+    let (pq_id, pq_pub) = gen_key(&home, tmp.path(), "pq.key", &["age"]);
+    let (ssh_id, ssh_pub) = gen_key(
+        &home,
+        tmp.path(),
+        "ssh.key",
+        &["ssh-ed25519", "--no-pq-warn"],
+    );
+
+    let input = tmp.path().join("data.bin");
+    fs::write(&input, b"hndl-check").unwrap();
+
+    // Pure PQ encryption: silent on stdout & stderr.
+    let pq_out = tmp.path().join("pq.vcrypt");
+    let pq_res = cmd_in(&home)
+        .args([
+            "encrypt",
+            "--no-self",
+            "--to",
+            &pq_pub,
+            "-o",
+            pq_out.to_str().unwrap(),
+            input.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(pq_res.status.success());
+    assert_eq!(pq_res.stdout, b"");
+    assert_eq!(pq_res.stderr, b"");
+
+    // Decrypting PQ file: also silent.
+    let pq_dec = tmp.path().join("pq.dec");
+    let dec_pq_res = cmd_in(&home)
+        .args([
+            "decrypt",
+            "-i",
+            pq_id.to_str().unwrap(),
+            "-o",
+            pq_dec.to_str().unwrap(),
+            pq_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(dec_pq_res.status.success());
+    assert_eq!(dec_pq_res.stderr, b"");
+
+    // Classical ssh-ed25519 recipient (even mixed with PQ): exact stderr HNDL warning.
+    let ssh_out = tmp.path().join("ssh.vcrypt");
+    let ssh_res = cmd_in(&home)
+        .args([
+            "encrypt",
+            "--no-self",
+            "--to",
+            &pq_pub,
+            "--to",
+            &ssh_pub,
+            "-o",
+            ssh_out.to_str().unwrap(),
+            input.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(ssh_res.status.success());
+    assert_eq!(ssh_res.stdout, b"");
+    let stderr = String::from_utf8(ssh_res.stderr).unwrap();
+    assert_eq!(
+        stderr.trim(),
+        "warning: encrypting to classical recipient(s) (ssh-ed25519); files may be decrypted by a future quantum computer (harvest-now-decrypt-later). Generate a post-quantum key with 'vcrypt key generate age' (age1pq1...), or suppress with --no-pq-warn / --quiet / VCRYPT_PQC_WARNINGS=off."
+    );
+
+    // Suppression via --no-pq-warn, --quiet, VCRYPT_PQC_WARNINGS=off, AGE_PQC_WARNINGS
+    for (idx, (flag, env_pair)) in [
+        (Some("--no-pq-warn"), None),
+        (Some("--quiet"), None),
+        (None, Some(("VCRYPT_PQC_WARNINGS", "off"))),
+        (
+            None,
+            Some(("AGE_PQC_WARNINGS", "SILENCE_I_KNOW_ITS_NOT_SAFE")),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let out_file = tmp.path().join(format!("suppressed-{idx}.vcrypt"));
+        let mut cmd = cmd_in(&home);
+        cmd.args(["encrypt", "--no-self", "--to", &ssh_pub]);
+        if let Some(f) = flag {
+            cmd.arg(f);
+        }
+        if let Some((k, v)) = env_pair {
+            cmd.env(k, v);
+        }
+        cmd.args(["-o", out_file.to_str().unwrap(), input.to_str().unwrap()]);
+        let res = cmd.output().unwrap();
+        assert!(res.status.success());
+        assert_eq!(res.stderr, b"", "suppression failed for case {idx}");
+    }
+
+    // Classical-only file emits `note:` on decrypt.
+    let classic_only = tmp.path().join("classic-only.vcrypt");
+    assert!(
+        cmd_in(&home)
+            .args([
+                "encrypt",
+                "--no-self",
+                "--no-pq-warn",
+                "--to",
+                &ssh_pub,
+                "-o",
+                classic_only.to_str().unwrap(),
+                input.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let dec_classic = tmp.path().join("classic.dec");
+    let dec_res = cmd_in(&home)
+        .args([
+            "decrypt",
+            "-i",
+            ssh_id.to_str().unwrap(),
+            "-o",
+            dec_classic.to_str().unwrap(),
+            classic_only.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(dec_res.status.success());
+    assert_eq!(
+        String::from_utf8(dec_res.stderr).unwrap().trim(),
+        "note: input was encrypted without post-quantum protection (ssh-ed25519); re-encrypt with an age1pq1... key for long-term confidentiality."
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pqc_only_and_env_precedence_fail_closed() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+
+    let (ssh_id, ssh_pub) = gen_key(
+        &home,
+        tmp.path(),
+        "ssh.key",
+        &["ssh-ed25519", "--no-pq-warn"],
+    );
+    let input = tmp.path().join("data.bin");
+    fs::write(&input, b"strict-pqc").unwrap();
+
+    let classic_out = tmp.path().join("classic.vcrypt");
+    assert!(
+        cmd_in(&home)
+            .args([
+                "encrypt",
+                "--no-self",
+                "--no-pq-warn",
+                "--to",
+                &ssh_pub,
+                "-o",
+                classic_out.to_str().unwrap(),
+                input.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // --pqc-only rejects classical encrypt even with --no-pq-warn
+    let blocked = tmp.path().join("blocked.vcrypt");
+    let res = cmd_in(&home)
+        .args([
+            "encrypt",
+            "--no-self",
+            "--pqc-only",
+            "--no-pq-warn",
+            "--to",
+            &ssh_pub,
+            "-o",
+            blocked.to_str().unwrap(),
+            input.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!res.status.success());
+    assert!(!blocked.exists());
+    assert!(String::from_utf8_lossy(&res.stderr).contains("PQC_REQUIRED"));
+
+    // VCRYPT_PQC_REQUIRED=yes rejects classical decrypt; ALLOW_ONLY_DECRYPT allows decrypt with note.
+    let dec_blocked = tmp.path().join("dec-blocked");
+    let res_yes = cmd_in(&home)
+        .env("VCRYPT_PQC_REQUIRED", "yes")
+        .args([
+            "decrypt",
+            "-i",
+            ssh_id.to_str().unwrap(),
+            "-o",
+            dec_blocked.to_str().unwrap(),
+            classic_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!res_yes.status.success());
+    assert!(!dec_blocked.exists());
+
+    // CLI --pqc-only overrides AGE_PQC_REQUIRED=ALLOW_ONLY_DECRYPT
+    let res_cli_override = cmd_in(&home)
+        .env("AGE_PQC_REQUIRED", "ALLOW_ONLY_DECRYPT")
+        .args([
+            "decrypt",
+            "--pqc-only",
+            "-i",
+            ssh_id.to_str().unwrap(),
+            "-o",
+            dec_blocked.to_str().unwrap(),
+            classic_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!res_cli_override.status.success());
+
+    // ALLOW_ONLY_DECRYPT permits decrypt with note
+    let dec_ok = tmp.path().join("dec-ok");
+    let res_allow = cmd_in(&home)
+        .env("AGE_PQC_REQUIRED", "ALLOW_ONLY_DECRYPT")
+        .args([
+            "decrypt",
+            "-i",
+            ssh_id.to_str().unwrap(),
+            "-o",
+            dec_ok.to_str().unwrap(),
+            classic_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(res_allow.status.success());
+    assert!(String::from_utf8_lossy(&res_allow.stderr).contains("note: input was encrypted"));
+
+    // Classical key generate & key self set obey --pqc-only
+    let gen_blocked = tmp.path().join("gen-blocked.key");
+    let gen_res = cmd_in(&home)
+        .args([
+            "key",
+            "generate",
+            "age",
+            "--classic",
+            "--pqc-only",
+            "-o",
+            gen_blocked.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!gen_res.status.success());
+    assert!(!gen_blocked.exists());
+
+    let self_res = cmd_in(&home)
+        .args(["key", "self", "set", "--pqc-only", &ssh_pub])
+        .output()
+        .unwrap();
+    assert!(!self_res.status.success());
+}

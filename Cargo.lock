@@ -2130,6 +2130,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "tempfile",
  "vaelcrypt",
  "windows-sys 0.61.2",
  "zeroize",

@@ -1,0 +1,538 @@
+//! End-to-end CLI workflows: .vcrypt v1, .age interop, recovery keys, keybook CRUD, lists, and `OsString` paths.
+
+use std::{
+    fs,
+    io::Write as _,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+
+use tempfile::TempDir;
+
+const VCRYPT: &str = env!("CARGO_BIN_EXE_vcrypt");
+
+fn clean_env(home: &Path) -> Vec<(&'static str, PathBuf)> {
+    vec![
+        ("XDG_CONFIG_HOME", home.join("config")),
+        ("XDG_DATA_HOME", home.join("data")),
+        ("HOME", home.to_path_buf()),
+    ]
+}
+
+fn run_vcrypt(home: &Path, args: &[&str]) -> std::process::Output {
+    let mut cmd = Command::new(VCRYPT);
+    for (k, v) in clean_env(home) {
+        cmd.env(k, v);
+    }
+    cmd.args(args).output().unwrap()
+}
+
+fn generate_pq_identity(home: &Path, dir: &Path, name: &str) -> (PathBuf, String) {
+    let id_path = dir.join(name);
+    let out = run_vcrypt(
+        home,
+        &["key", "generate", "age", "-o", id_path.to_str().unwrap()],
+    );
+    assert!(
+        out.status.success(),
+        "key generate failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let pubkey = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+    assert!(pubkey.starts_with("age1pq1"));
+    (id_path, pubkey)
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn default_vcrypt_encrypt_inspect_decrypt_and_export_age_roundtrip() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+
+    let (alice_id, alice_pub) = generate_pq_identity(&home, tmp.path(), "alice.key");
+    let (bob_id, bob_pub) = generate_pq_identity(&home, tmp.path(), "bob.key");
+
+    let plain = tmp.path().join("report.bin");
+    let payload = b"vaelcrypt alpha0 roundtrip payload \x00\xff\xfe".repeat(128);
+    fs::write(&plain, &payload).unwrap();
+
+    // Default encrypt creates <INPUT>.vcrypt with --public-metadata and --add-recovery-key.
+    let enc = run_vcrypt(
+        &home,
+        &[
+            "encrypt",
+            "--no-self",
+            "--public-metadata",
+            "--mime",
+            "application/octet-stream",
+            "--to",
+            &alice_pub,
+            "--add-recovery-key",
+            plain.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        enc.status.success(),
+        "encrypt failed: {}",
+        String::from_utf8_lossy(&enc.stderr)
+    );
+    let enc_stderr = String::from_utf8(enc.stderr).unwrap();
+    let rec_line = enc_stderr
+        .lines()
+        .find(|line| line.contains("VCR1"))
+        .expect("expected generated VCR1 recovery key on stderr");
+    let recovery_key = rec_line
+        .split_whitespace()
+        .find(|tok| tok.starts_with("VCR1"))
+        .unwrap()
+        .to_owned();
+
+    let vcrypt_path = tmp.path().join("report.bin.vcrypt");
+    assert!(vcrypt_path.is_file());
+
+    // Keyless inspect (--json)
+    let insp = run_vcrypt(&home, &["inspect", "--json", vcrypt_path.to_str().unwrap()]);
+    assert!(insp.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&insp.stdout).unwrap();
+    assert_eq!(json["format"], "vcrypt-v1");
+    assert_eq!(json["pqc_assessment"], "post-quantum");
+    assert_eq!(json["slot_count"], 2);
+    assert_eq!(json["public_metadata"]["unverified"], true);
+    assert_eq!(
+        json["public_metadata"]["mime_type"],
+        "application/octet-stream"
+    );
+
+    // Decrypt using recovery key file
+    let rk_file = tmp.path().join("recovery.txt");
+    fs::write(&rk_file, format!("{recovery_key}\n")).unwrap();
+    let dec_rk = tmp.path().join("from-recovery.bin");
+    let dec = run_vcrypt(
+        &home,
+        &[
+            "decrypt",
+            "--recovery-key-file",
+            rk_file.to_str().unwrap(),
+            "-o",
+            dec_rk.to_str().unwrap(),
+            vcrypt_path.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        dec.status.success(),
+        "decrypt with recovery key failed: {}",
+        String::from_utf8_lossy(&dec.stderr)
+    );
+    assert_eq!(fs::read(&dec_rk).unwrap(), payload);
+
+    // Default decrypt strips .vcrypt suffix (to non-existing path)
+    fs::remove_file(&plain).unwrap();
+    let dec_default = run_vcrypt(
+        &home,
+        &[
+            "decrypt",
+            "-i",
+            alice_id.to_str().unwrap(),
+            vcrypt_path.to_str().unwrap(),
+        ],
+    );
+    assert!(dec_default.status.success());
+    assert_eq!(fs::read(&plain).unwrap(), payload);
+
+    // Export .vcrypt v1 directly to .age for Bob
+    let exported = tmp.path().join("for-bob.age");
+    let exp = run_vcrypt(
+        &home,
+        &[
+            "export-age",
+            "-i",
+            alice_id.to_str().unwrap(),
+            "--no-self",
+            "--to",
+            &bob_pub,
+            "-a",
+            "-o",
+            exported.to_str().unwrap(),
+            vcrypt_path.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        exp.status.success(),
+        "export-age failed: {}",
+        String::from_utf8_lossy(&exp.stderr)
+    );
+    assert!(
+        fs::read_to_string(&exported)
+            .unwrap()
+            .starts_with("-----BEGIN AGE ENCRYPTED FILE-----")
+    );
+
+    // Decrypt exported .age with Bob's key
+    let bob_out = tmp.path().join("bob-plain.bin");
+    let dec_bob = run_vcrypt(
+        &home,
+        &[
+            "decrypt",
+            "-i",
+            bob_id.to_str().unwrap(),
+            "-o",
+            bob_out.to_str().unwrap(),
+            exported.to_str().unwrap(),
+        ],
+    );
+    assert!(dec_bob.status.success());
+    assert_eq!(fs::read(&bob_out).unwrap(), payload);
+}
+
+#[test]
+fn format_age_armored_and_binary_interop_with_system_age() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+
+    // Generate a classical X25519 key for stock `age 1.3.2` interop.
+    let id_path = tmp.path().join("classic.key");
+    let gen_out = run_vcrypt(
+        &home,
+        &[
+            "key",
+            "generate",
+            "age",
+            "--classic",
+            "--no-pq-warn",
+            "-o",
+            id_path.to_str().unwrap(),
+        ],
+    );
+    assert!(gen_out.status.success());
+    let pubkey = String::from_utf8(gen_out.stdout).unwrap().trim().to_owned();
+    assert!(pubkey.starts_with("age1") && !pubkey.starts_with("age1pq1"));
+
+    let plain = tmp.path().join("msg.txt");
+    fs::write(&plain, b"hello stock age").unwrap();
+
+    // Default output with --format age --armor is still <INPUT>.age
+    let enc = run_vcrypt(
+        &home,
+        &[
+            "encrypt",
+            "--format",
+            "age",
+            "--armor",
+            "--no-self",
+            "--no-pq-warn",
+            "--to",
+            &pubkey,
+            plain.to_str().unwrap(),
+        ],
+    );
+    assert!(enc.status.success());
+    let age_path = tmp.path().join("msg.txt.age");
+    assert!(age_path.is_file());
+
+    // Decrypt using system `age` binary if installed
+    if let Ok(age_out) = Command::new("age")
+        .args([
+            "--decrypt",
+            "-i",
+            id_path.to_str().unwrap(),
+            age_path.to_str().unwrap(),
+        ])
+        .output()
+    {
+        assert!(age_out.status.success());
+        assert_eq!(age_out.stdout, b"hello stock age");
+    }
+
+    // Encrypt with system `age`, decrypt with `vcrypt`
+    if Command::new("age").arg("--version").output().is_ok() {
+        let sys_age_file = tmp.path().join("from-age.age");
+        let sys_enc = Command::new("age")
+            .args([
+                "-r",
+                &pubkey,
+                "-o",
+                sys_age_file.to_str().unwrap(),
+                plain.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(sys_enc.status.success());
+
+        let vcrypt_dec = tmp.path().join("from-age.txt");
+        let dec = run_vcrypt(
+            &home,
+            &[
+                "decrypt",
+                "--no-pq-warn",
+                "-i",
+                id_path.to_str().unwrap(),
+                "-o",
+                vcrypt_dec.to_str().unwrap(),
+                sys_age_file.to_str().unwrap(),
+            ],
+        );
+        assert!(dec.status.success());
+        assert_eq!(fs::read(&vcrypt_dec).unwrap(), b"hello stock age");
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn key_and_list_crud_and_resolve_with_group_alias() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let db = tmp.path().join("keybook.sqlite3");
+    let db_str = db.to_str().unwrap();
+
+    let (_, alice_pq) = generate_pq_identity(&home, tmp.path(), "alice.key");
+    let (_, alice_pq_2) = generate_pq_identity(&home, tmp.path(), "alice2.key");
+    let (_, bob_classic) = {
+        let id_path = tmp.path().join("bob.key");
+        let out = run_vcrypt(
+            &home,
+            &[
+                "key",
+                "generate",
+                "age",
+                "--classic",
+                "--no-pq-warn",
+                "-o",
+                id_path.to_str().unwrap(),
+            ],
+        );
+        assert!(out.status.success());
+        (
+            id_path,
+            String::from_utf8(out.stdout).unwrap().trim().to_owned(),
+        )
+    };
+
+    // Positional add + --append + --name form
+    assert!(
+        run_vcrypt(&home, &["--db", db_str, "key", "add", "alice", &alice_pq])
+            .status
+            .success()
+    );
+    assert!(
+        run_vcrypt(
+            &home,
+            &[
+                "--db",
+                db_str,
+                "key",
+                "add",
+                "alice",
+                &alice_pq_2,
+                "--append"
+            ]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_vcrypt(
+            &home,
+            &["--db", db_str, "key", "add", "--name", "bob", &bob_classic]
+        )
+        .status
+        .success()
+    );
+
+    // key show --json
+    let show = run_vcrypt(&home, &["--db", db_str, "key", "show", "--json", "alice"]);
+    assert!(show.status.success());
+    let show_json: serde_json::Value = serde_json::from_slice(&show.stdout).unwrap();
+    assert_eq!(show_json["name"], "alice");
+    assert_eq!(show_json["keys"].as_array().unwrap().len(), 2);
+    let fp2 = show_json["keys"][1]["fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Remove one key by fingerprint (--yes)
+    assert!(
+        run_vcrypt(
+            &home,
+            &[
+                "--db", db_str, "key", "remove", "alice", "--key", &fp2, "--yes"
+            ]
+        )
+        .status
+        .success()
+    );
+
+    // key rename + list alias `group`
+    assert!(
+        run_vcrypt(
+            &home,
+            &["--db", db_str, "key", "rename", "alice", "alice-renamed"]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_vcrypt(&home, &["--db", db_str, "group", "create", "core"])
+            .status
+            .success()
+    );
+    assert!(
+        run_vcrypt(&home, &["--db", db_str, "list", "create", "eng"])
+            .status
+            .success()
+    );
+    assert!(
+        run_vcrypt(
+            &home,
+            &["--db", db_str, "list", "add", "core", "alice-renamed"]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_vcrypt(
+            &home,
+            &["--db", db_str, "list", "add", "eng", "@core", "bob"]
+        )
+        .status
+        .success()
+    );
+
+    // list resolve --json
+    let resolved = run_vcrypt(&home, &["--db", db_str, "list", "resolve", "--json", "eng"]);
+    assert!(resolved.status.success());
+    let res_json: serde_json::Value = serde_json::from_slice(&resolved.stdout).unwrap();
+    assert_eq!(res_json["pqc_assessment"], "mixed-classical");
+    assert_eq!(res_json["recipients"].as_array().unwrap().len(), 2);
+
+    // list rename + variadic remove + delete
+    assert!(
+        run_vcrypt(
+            &home,
+            &["--db", db_str, "list", "rename", "eng", "platform"]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_vcrypt(
+            &home,
+            &["--db", db_str, "list", "remove", "platform", "@core", "bob"]
+        )
+        .status
+        .success()
+    );
+    let list_show = run_vcrypt(
+        &home,
+        &["--db", db_str, "list", "show", "--json", "platform"],
+    );
+    assert!(list_show.status.success());
+    let ls_json: serde_json::Value = serde_json::from_slice(&list_show.stdout).unwrap();
+    assert_eq!(ls_json["members"].as_array().unwrap().len(), 0);
+
+    assert!(
+        run_vcrypt(&home, &["--db", db_str, "list", "delete", "platform"])
+            .status
+            .success()
+    );
+    assert!(
+        run_vcrypt(&home, &["--db", db_str, "key", "rm", "bob", "--yes"])
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn stdin_stdout_and_non_utf8_osstring_paths_work() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let (id_path, pubkey) = generate_pq_identity(&home, tmp.path(), "id.key");
+
+    // Stdin -> stdout -> stdin -> file
+    let mut enc = Command::new(VCRYPT);
+    for (k, v) in clean_env(&home) {
+        enc.env(k, v);
+    }
+    let mut child = enc
+        .args(["encrypt", "--no-self", "--to", &pubkey, "-o", "-", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"piped-data")
+        .unwrap();
+    let enc_out = child.wait_with_output().unwrap();
+    assert!(enc_out.status.success());
+
+    let mut dec = Command::new(VCRYPT);
+    for (k, v) in clean_env(&home) {
+        dec.env(k, v);
+    }
+    let mut dec_child = dec
+        .args(["decrypt", "-i", id_path.to_str().unwrap(), "-o", "-", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    dec_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&enc_out.stdout)
+        .unwrap();
+    let dec_out = dec_child.wait_with_output().unwrap();
+    assert!(dec_out.status.success());
+    assert_eq!(dec_out.stdout, b"piped-data");
+
+    #[cfg(unix)]
+    {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+        let bad_utf8_name = OsString::from_vec(b"file-\xff-name.bin".to_vec());
+        let bad_path = tmp.path().join(bad_utf8_name);
+        fs::write(&bad_path, b"non-utf8 path bytes").unwrap();
+
+        let mut enc_cmd = Command::new(VCRYPT);
+        for (k, v) in clean_env(&home) {
+            enc_cmd.env(k, v);
+        }
+        let enc_status = enc_cmd
+            .arg("encrypt")
+            .arg("--no-self")
+            .arg("--to")
+            .arg(&pubkey)
+            .arg(&bad_path)
+            .status()
+            .unwrap();
+        assert!(enc_status.success());
+
+        let mut expected_vcrypt = bad_path.as_os_str().to_os_string();
+        expected_vcrypt.push(".vcrypt");
+        let expected_vcrypt = PathBuf::from(expected_vcrypt);
+        assert!(expected_vcrypt.is_file());
+
+        fs::remove_file(&bad_path).unwrap();
+        let mut dec_cmd = Command::new(VCRYPT);
+        for (k, v) in clean_env(&home) {
+            dec_cmd.env(k, v);
+        }
+        let dec_status = dec_cmd
+            .arg("decrypt")
+            .arg("-i")
+            .arg(&id_path)
+            .arg(&expected_vcrypt)
+            .status()
+            .unwrap();
+        assert!(dec_status.success());
+        assert_eq!(fs::read(&bad_path).unwrap(), b"non-utf8 path bytes");
+    }
+}
