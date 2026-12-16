@@ -1,13 +1,13 @@
 # vaelcrypt-archive
 
-Safe atomic private output staging, encrypted `tar`/`zstd` archiving (`.tar.zst.vcrypt` and `.tar.zst.age`), `WinZip` AES-256 AE-2 export, and verified platform publication primitives for Vaelcrypt.
+Safe atomic private output staging, encrypted `tar`/`zstd` archiving (`.tar.zst.vcrypt` and `.tar.zst.age`), `WinZip` AES-256 AE-2 export, and verified platform publication primitives for Vaelcrypt (`0.0.0-alpha.0`).
 
 ## Security invariants
 
 - `#![deny(unsafe_code)]` at crate root, `#![forbid(unsafe_code)]` on all non-OS modules (`error`, `pipe`, `native_archive`, `zip_export`), with `#[allow(unsafe_code)]` strictly isolated to documented `// SAFETY:` syscall wrappers in `src/platform/`.
-- All cryptographic streams delegate to [`neotales_crypto_file`].
-- Atomic no-replace publication (`write_new_file`, `write_new_ciphertext_file`, `VerifiedCiphertextTarget`, `extract_archive`, `create_encrypted_zip`).
-- Feature gates: `experimental-private-output`, `experimental-library-output`, `experimental-archive-output`.
+- All cryptographic streams delegate to [`neotales_crypto_file`](../neotales-crypto-file/README.md).
+- Atomic no-replace publication (`write_new_file`, `write_new_ciphertext_file`, `VerifiedCiphertextTarget`, `extract_archive`, `create_encrypted_zip`); returns `Publication::Synced` or `Publication::DurabilityUnconfirmed` so callers never retry committed publications blindly.
+- Feature gates on macOS and Windows: `experimental-private-output`, `experimental-library-output`, `experimental-archive-output`.
 
 ## Example
 
