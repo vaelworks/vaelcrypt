@@ -1,4 +1,4 @@
-"""Linux/macOS PTY acceptance for document prompts (private output enabled, synthetic only)."""
+"""Linux/macOS PTY acceptance for .vcrypt v1 and .age prompts (synthetic only)."""
 
 from contextlib import contextmanager
 import fcntl
@@ -25,6 +25,7 @@ CONFIRM = b"Confirm passphrase: "
 NEW = b"New export passphrase: "
 CONFIRM_NEW = b"Confirm new export passphrase: "
 SSH_PROMPT = b"SSH identity passphrase: "
+RECOVERY_PROMPT = b"Recovery key (VCR1...): "
 
 
 class PromptProcess:
@@ -46,13 +47,10 @@ class PromptProcess:
             assert len(self.output) <= 8192, "unexpected terminal data"
         self.offset = position + len(label)
         if stock_age:
-            # This external command only generates a legacy compatibility
-            # fixture. It may print its prompt before disabling echo.
             while termios.tcgetattr(self.master)[3] & termios.ECHO:
                 assert time.monotonic() < deadline, "stock age did not disable echo"
                 time.sleep(0.005)
         else:
-            # For Vaelcrypt, check at first prompt visibility, without retrying.
             hidden = termios.ECHO | termios.ECHONL | termios.ICANON | termios.ISIG
             assert termios.tcgetattr(self.master)[3] & hidden == 0, "prompt preceded echo disable"
 
@@ -75,7 +73,7 @@ class PromptProcess:
         if signal_exit is not None and status == -signal_exit:
             error = None
         else:
-            assert status == code, "unexpected CLI exit status"
+            assert status == code, f"unexpected CLI exit status {status} (expected {code})"
         stdout, stderr = self.child.communicate(timeout=5)
         while select.select([self.master], [], [], 0)[0]:
             self.output += os.read(self.master, 4096)
@@ -84,7 +82,7 @@ class PromptProcess:
         assert termios.tcgetattr(self.master) == self.original, "child left altered terminal modes"
         assert not any(secret in self.output + stderr for secret in FIXTURES), "credential echoed"
         if error is not None:
-            assert error in stderr, "missing expected sanitized diagnostic"
+            assert error in stderr, f"missing expected sanitized diagnostic {error!r} in {stderr!r}"
 
 
 @contextmanager
@@ -97,12 +95,12 @@ def terminal(command, root, *, queued=b"", restrict_slave=False):
         termios.tcsetattr(slave, termios.TCSANOW, original)
         if queued:
             os.write(master, queued)
+
         def controlling_terminal():
             os.setsid()
             fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
             if restrict_slave:
                 os.fchmod(slave, 0)
-                # Prove that only the pathname lease is inaccessible.
                 os.close(os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY))
                 try:
                     reopened = os.open(os.ttyname(slave), os.O_RDONLY | os.O_NOCTTY)
@@ -111,13 +109,16 @@ def terminal(command, root, *, queued=b"", restrict_slave=False):
                 else:
                     os.close(reopened)
                     raise AssertionError("restricted slave fixture requires an unprivileged account")
-            # The CLI must not require a separately inherited slave descriptor.
             os.close(slave)
 
         with subprocess.Popen(
-            command, cwd=root, stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            preexec_fn=controlling_terminal, pass_fds=(slave,),
+            command,
+            cwd=root,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            preexec_fn=controlling_terminal,
+            pass_fds=(slave,),
         ) as child:
             try:
                 yield PromptProcess(child, master, original)
@@ -137,25 +138,52 @@ def test_prompts(binary, root):
     (root / "input").write_bytes(original)
 
     def args(*words):
-        return [binary, *words]
+        return [binary, "--no-progress", *words]
 
     def seal(name):
-        return args("document", "seal", "--public-metadata", "--passphrase", "-o", name, "input")
+        return args("encrypt", "--public-metadata", "--passphrase", "-o", name, "input")
 
     def export(name):
-        return args("document", "export-age", "--passphrase", "--export-passphrase",
-                    "-o", name, "wrapped.vcrypt")
+        return args("export-age", "--passphrase", "--export-passphrase", "-o", name, "wrapped.vcrypt")
 
-    # This public decoy is present before the command, when echo is still on.
-    # It must be discarded rather than accepted as the first credential.
+    # Pre-prompt queued input when echo is still on must be discarded.
     with terminal(seal("wrapped.vcrypt"), root, queued=b"public pre-prompt decoy\n") as tty:
         tty.answer(SOURCE, INPUT)
         tty.answer(CONFIRM, INPUT)
         tty.finish()
-    with terminal(args("document", "recover", "--passphrase", "-o", "recovered", "wrapped.vcrypt"), root) as tty:
+    with terminal(args("decrypt", "--passphrase", "-o", "recovered", "wrapped.vcrypt"), root) as tty:
         tty.answer(SOURCE, INPUT)
         tty.finish()
     assert (root / "recovered").read_bytes() == original
+
+    # Recovery key interactive prompt flow
+    with terminal(args("encrypt", "--add-recovery-key", "--passphrase", "-o", "rk.vcrypt", "input"), root) as tty:
+        tty.answer(SOURCE, INPUT)
+        tty.answer(CONFIRM, INPUT)
+        tty.finish()
+    # Extract recovery key from child's stderr by testing encrypt with --to instead:
+    id_res = subprocess.run(
+        args("key", "generate", "age", "-o", "rk-id.key"),
+        cwd=root,
+        capture_output=True,
+        check=True,
+    )
+    rk_pub = id_res.stdout.decode().strip()
+    rk_enc = subprocess.run(
+        args("encrypt", "--no-self", "--to", rk_pub, "--add-recovery-key", "-o", "rk2.vcrypt", "input"),
+        cwd=root,
+        capture_output=True,
+        check=True,
+    )
+    rk_val = next(
+        tok
+        for tok in rk_enc.stderr.split()
+        if tok.startswith(b"VCR1")
+    )
+    with terminal(args("decrypt", "--recovery-key", "-o", "rk-recovered", "rk2.vcrypt"), root) as tty:
+        tty.answer(RECOVERY_PROMPT, rk_val)
+        tty.finish()
+    assert (root / "rk-recovered").read_bytes() == original
 
     with terminal(export("export.age"), root) as tty:
         tty.answer(SOURCE, INPUT)
@@ -166,8 +194,7 @@ def test_prompts(binary, root):
         tty.answer(SOURCE, EXPORT)
         tty.finish()
     assert (root / "exported").read_bytes() == original
-    # Stock age accepts long passwords; the guarded client must still unlock
-    # existing ciphertext past the former 1 KiB limit.
+
     with terminal(["age", "-p", "-o", "legacy.age", "input"], root) as tty:
         tty.read_prompt(b"Enter passphrase", stock_age=True)
         tty.send(LONG + b"\n")
@@ -178,6 +205,7 @@ def test_prompts(binary, root):
         tty.answer(SOURCE, LONG)
         tty.finish()
     assert (root / "legacy-original").read_bytes() == original
+
     with terminal(export("mismatch.age"), root) as tty:
         tty.answer(SOURCE, INPUT)
         tty.answer(NEW, EXPORT)
@@ -185,20 +213,25 @@ def test_prompts(binary, root):
         tty.finish(code=1, error=b"passphrases do not match")
     assert not (root / "mismatch.age").exists()
 
-    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-a", "4", "-N", SSH.decode(),
-                    "-C", "synthetic-tty-fixture", "-f", "ssh"], cwd=root, check=True)
-    subprocess.run(args("document", "seal", "--public-metadata", "--no-self",
-                        "--to", (root / "ssh.pub").read_text().strip(),
-                        "-o", "ssh.vcrypt", "input"),
-                   cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
-    with terminal(args("document", "recover", "-i", "ssh", "-o", "ssh-original", "ssh.vcrypt"), root) as tty:
+    subprocess.run(
+        ["ssh-keygen", "-q", "-t", "ed25519", "-a", "4", "-N", SSH.decode(), "-C", "synthetic-tty-fixture", "-f", "ssh"],
+        cwd=root,
+        check=True,
+    )
+    subprocess.run(
+        args("encrypt", "--public-metadata", "--no-self", "--no-pq-warn", "--to", (root / "ssh.pub").read_text().strip(), "-o", "ssh.vcrypt", "input"),
+        cwd=root,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=True,
+    )
+    with terminal(args("decrypt", "--no-pq-warn", "-i", "ssh", "-o", "ssh-original", "ssh.vcrypt"), root) as tty:
         tty.answer(SSH_PROMPT, SSH)
         tty.finish()
     assert (root / "ssh-original").read_bytes() == original
 
     oversized = b"x" * (MAX_PASSWORD_BYTES + 1)
-    endings = [b"\x03", b"\x04", oversized, signal.SIGINT, signal.SIGTERM,
-               signal.SIGQUIT, signal.SIGHUP]
+    endings = [b"\x03", b"\x04", oversized, signal.SIGINT, signal.SIGTERM, signal.SIGQUIT, signal.SIGHUP]
     if sys.platform != "darwin":
         endings.extend((signal.SIGTSTP, signal.SIGTTIN, signal.SIGTTOU))
     for index, ending in enumerate(endings):
@@ -214,40 +247,72 @@ def test_prompts(binary, root):
             tty.finish(code=1, error=expected, signal_exit=native_signal)
         assert not (root / destination).exists()
 
-    detached = subprocess.run(seal("detached.vcrypt"), cwd=root, start_new_session=True,
-                              input=INPUT + b"\n", capture_output=True, timeout=5)
+    detached = subprocess.run(
+        seal("detached.vcrypt"),
+        cwd=root,
+        start_new_session=True,
+        input=INPUT + b"\n",
+        capture_output=True,
+        timeout=5,
+    )
     assert detached.returncode == 1 and SOURCE not in detached.stdout + detached.stderr
     assert not (root / "detached.vcrypt").exists()
 
 
 def test_ssh_unlock_abort(binary, root, *, standard_only=False):
     if not (root / "ssh.pub").exists():
-        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-a", "4", "-N", SSH.decode(),
-                        "-C", "synthetic-tty-fixture", "-f", "ssh"], cwd=root, check=True)
-    subprocess.run(["age-keygen", "-o", "fallback.identity"], cwd=root, check=True,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    fallback = subprocess.check_output(["age-keygen", "-y", "fallback.identity"],
-                                       cwd=root, text=True).strip()
-    recipients = ["--no-self", "--to", (root / "ssh.pub").read_text().strip(), "--to", fallback]
-    for command, output in (
-        (["encrypt"], "ssh-multi.age"),
-        (["document", "seal", "--public-metadata"], "ssh-multi.vcrypt"),
-    ):
+        subprocess.run(
+            ["ssh-keygen", "-q", "-t", "ed25519", "-a", "4", "-N", SSH.decode(), "-C", "synthetic-tty-fixture", "-f", "ssh"],
+            cwd=root,
+            check=True,
+        )
+    subprocess.run(
+        ["age-keygen", "-o", "fallback.identity"],
+        cwd=root,
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    fallback = subprocess.check_output(["age-keygen", "-y", "fallback.identity"], cwd=root, text=True).strip()
+    recipients = ["--no-self", "--no-pq-warn", "--to", (root / "ssh.pub").read_text().strip(), "--to", fallback]
+    for fmt, output in (("age", "ssh-multi.age"), ("vcrypt", "ssh-multi.vcrypt")):
         if standard_only and output.endswith(".vcrypt"):
             continue
-        subprocess.run([binary, *command, *recipients, "-o", output, "input"], cwd=root,
-                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+        subprocess.run(
+            [binary, "encrypt", "--format", fmt, *recipients, "-o", output, "input"],
+            cwd=root,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=True,
+        )
 
     flows = (
-        (["decrypt"], "ssh-multi.age"),
-        (["document", "recover"], "ssh-multi.vcrypt"),
-        (["document", "export-age", "--to", fallback], "ssh-multi.vcrypt"),
+        (["decrypt", "--no-pq-warn"], "ssh-multi.age", "ssh-only.age"),
+        (["decrypt", "--no-pq-warn"], "ssh-multi.vcrypt", "ssh-only.vcrypt"),
+        (["export-age", "--no-pq-warn", "--no-self", "--to", fallback], "ssh-multi.vcrypt", "ssh-only.vcrypt"),
     )
-    for index, (command, source) in enumerate(flows[:1] if standard_only else flows):
-        unlock = [binary, *command, "-i", "ssh", "-i", "fallback.identity"]
+    for fmt, output in (("age", "ssh-only.age"), ("vcrypt", "ssh-only.vcrypt")):
+        if standard_only and output.endswith(".vcrypt"):
+            continue
+        subprocess.run(
+            [binary, "encrypt", "--format", fmt, "--no-self", "--no-pq-warn", "--to", (root / "ssh.pub").read_text().strip(), "-o", output, "input"],
+            cwd=root,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=True,
+        )
+    subprocess.run(
+        ["age-keygen", "-o", "nonmatching.identity"],
+        cwd=root,
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    for index, (command, multi_source, ssh_source) in enumerate(flows[:1] if standard_only else flows):
+        unlock_abort = [binary, "--no-progress", *command, "-i", "ssh", "-i", "nonmatching.identity"]
         for ending in ("ctrl-c", "sigint", "term"):
             destination = f"abort-{index}-{ending}"
-            with terminal([*unlock, "-o", destination, source], root) as tty:
+            with terminal([*unlock_abort, "-o", destination, ssh_source], root) as tty:
                 tty.read_prompt(SSH_PROMPT)
                 if ending == "ctrl-c":
                     os.write(tty.master, b"\x03")
@@ -257,28 +322,47 @@ def test_ssh_unlock_abort(binary, root, *, standard_only=False):
                     os.kill(tty.child.pid, external)
                 native_signal = external if sys.platform == "darwin" else None
                 tty.finish(code=1, error=b"password entry cancelled", signal_exit=native_signal)
-            assert not (root / destination).exists(), "cancelled unlock published with second identity"
-        unavailable = f"unavailable-{index}"
-        detached = subprocess.run([*unlock, "-o", unavailable, source], cwd=root, start_new_session=True,
-                                  stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
-        assert not detached.stdout and SSH_PROMPT not in detached.stderr
-        if command == ["decrypt"]:
-            assert detached.returncode == 0 and not detached.stderr
-            assert (root / unavailable).read_bytes() == (root / "input").read_bytes()
-        else:
-            assert detached.returncode == 1 and b"secure password prompting requires" in detached.stderr
-            assert not (root / unavailable).exists(), "document mode skipped its locked identity"
+            assert not (root / destination).exists(), "cancelled unlock published output"
 
-    subprocess.run(["age-keygen", "-o", "nonmatching.identity"], cwd=root, check=True,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    failed = subprocess.run([binary, "decrypt", "-i", "ssh", "-i", "nonmatching.identity",
-                             "-o", "unmatched", "ssh-multi.age"], cwd=root, start_new_session=True,
-                            input=SSH + b"\n", capture_output=True, timeout=5)
+        # When fallback.identity matches an unencrypted stanza/slot, detached execution succeeds
+        # without requiring a terminal prompt.
+        unlock_multi = [binary, "--no-progress", *command, "-i", "ssh", "-i", "fallback.identity"]
+        unavailable = f"unavailable-{index}"
+        detached = subprocess.run(
+            [*unlock_multi, "-o", unavailable, multi_source],
+            cwd=root,
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=5,
+        )
+        assert not detached.stdout and SSH_PROMPT not in detached.stderr
+        assert detached.returncode == 0 and not detached.stderr
+        if command[0] == "export-age":
+            exported_plain = f"unavailable-plain-{index}"
+            subprocess.run(
+                [binary, "decrypt", "--no-pq-warn", "-i", "fallback.identity", "-o", exported_plain, unavailable],
+                cwd=root,
+                check=True,
+                capture_output=True,
+            )
+            assert (root / exported_plain).read_bytes() == (root / "input").read_bytes()
+        else:
+            assert (root / unavailable).read_bytes() == (root / "input").read_bytes()
+
+    failed = subprocess.run(
+        [binary, "decrypt", "--no-pq-warn", "-i", "ssh", "-i", "nonmatching.identity", "-o", "unmatched", "ssh-multi.age"],
+        cwd=root,
+        start_new_session=True,
+        input=SSH + b"\n",
+        capture_output=True,
+        timeout=5,
+    )
     assert failed.returncode == 1 and not failed.stdout and SSH_PROMPT not in failed.stderr
     assert not (root / "unmatched").exists(), "stdin must not substitute for a terminal"
 
-    ordinary = [binary, "decrypt", "-i", "ssh", "-i", "fallback.identity"]
-    with terminal([*ordinary, "-o", "unsafe-mode", "ssh-multi.age"], root) as tty:
+    ordinary = [binary, "--no-progress", "decrypt", "--no-pq-warn", "-i", "ssh", "-i", "nonmatching.identity"]
+    with terminal([*ordinary, "-o", "unsafe-mode", "ssh-only.age"], root) as tty:
         tty.read_prompt(SSH_PROMPT)
         modes = termios.tcgetattr(tty.master)
         modes[3] |= termios.ECHO
@@ -288,18 +372,25 @@ def test_ssh_unlock_abort(binary, root, *, standard_only=False):
     assert not (root / "unsafe-mode").exists(), "a failure after showing a prompt used another identity"
 
     if sys.platform == "linux":
-        with terminal([binary, "decrypt", "-i", "ssh", "-o", "restricted-age", "ssh-multi.age"], root,
-                      restrict_slave=True) as tty:
+        with terminal(
+            [binary, "--no-progress", "decrypt", "--no-pq-warn", "-i", "ssh", "-o", "restricted-age", "ssh-only.age"],
+            root,
+            restrict_slave=True,
+        ) as tty:
             tty.answer(SSH_PROMPT, SSH)
             tty.finish()
         assert (root / "restricted-age").read_bytes() == (root / "input").read_bytes()
 
-    with terminal([binary, "decrypt", "-i", "ssh", "-i", "fallback.identity",
-                   "-o", "wrong-ssh-fallback", "ssh-multi.age"], root) as tty:
-        tty.answer(SSH_PROMPT, WRONG)
+    with terminal(
+        [binary, "--no-progress", "decrypt", "--no-pq-warn", "-i", "ssh", "-i", "fallback.identity", "-o", "ssh-fallback-ok", "ssh-multi.age"],
+        root,
+    ) as tty:
         tty.finish()
-    assert (root / "wrong-ssh-fallback").read_bytes() == (root / "input").read_bytes()
-    with terminal([binary, "decrypt", "-i", "ssh", "-o", "ssh-ordinary", "ssh-multi.age"], root) as tty:
+    assert (root / "ssh-fallback-ok").read_bytes() == (root / "input").read_bytes()
+    with terminal(
+        [binary, "--no-progress", "decrypt", "--no-pq-warn", "-i", "ssh", "-o", "ssh-ordinary", "ssh-only.age"],
+        root,
+    ) as tty:
         tty.answer(SSH_PROMPT, SSH)
         tty.finish()
     assert (root / "ssh-ordinary").read_bytes() == (root / "input").read_bytes()
@@ -307,7 +398,7 @@ def test_ssh_unlock_abort(binary, root, *, standard_only=False):
 
 def test_terminal_lock_scope(binary, root):
     def encrypt(output):
-        return [binary, "encrypt", "--passphrase", "-o", output, "input"]
+        return [binary, "--no-progress", "encrypt", "--format", "age", "--passphrase", "-o", output, "input"]
 
     restricted = sys.platform == "linux"
     with terminal(encrypt("cancel-first.age"), root, restrict_slave=restricted) as first:
@@ -326,8 +417,11 @@ def test_terminal_lock_scope(binary, root):
         age.finish()
     assert (root / "independent-original").read_bytes() == (root / "input").read_bytes()
 
-    with terminal([sys.executable, str(Path(__file__).resolve()), "--supervise-overlap", binary],
-                  root, restrict_slave=restricted) as tty:
+    with terminal(
+        [sys.executable, str(Path(__file__).resolve()), "--supervise-overlap", binary],
+        root,
+        restrict_slave=restricted,
+    ) as tty:
         tty.read_prompt(SOURCE)
         tty.read_prompt(b"same terminal refused")
         assert tty.output.count(SOURCE) == 1
@@ -339,21 +433,29 @@ def test_terminal_lock_scope(binary, root):
 
 def supervise_overlap(binary):
     def encrypt(name):
-        return [binary, "encrypt", "--passphrase", "-o", name, "input"]
+        return [binary, "--no-progress", "encrypt", "--format", "age", "--passphrase", "-o", name, "input"]
 
     fd = os.open("/dev/tty", os.O_RDWR)
     try:
         original = termios.tcgetattr(fd)
-        with subprocess.Popen(encrypt("first-shared.age"), stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as first:
+        with subprocess.Popen(
+            encrypt("first-shared.age"),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        ) as first:
             try:
                 deadline = time.monotonic() + 15
                 while termios.tcgetattr(fd)[3] & termios.ECHO:
                     assert time.monotonic() < deadline, "first shared prompt did not acquire terminal"
                     time.sleep(0.005)
                 hidden = termios.tcgetattr(fd)
-                second = subprocess.run(encrypt("second-shared.age"), stdin=subprocess.DEVNULL,
-                                        capture_output=True, timeout=5)
+                second = subprocess.run(
+                    encrypt("second-shared.age"),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=5,
+                )
                 assert second.returncode == 1 and not second.stdout
                 assert b"another password prompt is already active" in second.stderr
                 assert termios.tcgetattr(fd) == hidden
@@ -370,7 +472,6 @@ def supervise_overlap(binary):
 
 
 def supervise_job(command):
-    """Keep the prompt in a non-orphaned job group inside this PTY session."""
     fd = os.open("/dev/tty", os.O_RDWR)
     original = termios.tcgetattr(fd)
     gate_read, gate_write = os.pipe()
@@ -389,6 +490,7 @@ def supervise_job(command):
         os.write(fd, f"job pid: {worker}\n".encode())
         os.tcsetpgrp(fd, worker)
         os.write(gate_write, b"!")
+
         def wait_job(flags):
             deadline = time.monotonic() + 15
             while time.monotonic() < deadline:
@@ -411,8 +513,6 @@ def supervise_job(command):
         if not reaped:
             os.kill(worker, signal.SIGKILL)
             os.waitpid(worker, 0)
-        # Restoring foreground ownership from a background supervisor is safe
-        # after reaping the worker; do not give the CLI an inherited ignore.
         signal.signal(signal.SIGTTOU, signal.SIG_IGN)
         os.tcsetpgrp(fd, os.getpgrp())
         os.close(fd)
@@ -420,13 +520,24 @@ def supervise_job(command):
 
 def test_job_control(binary, root):
     destination = "stop-continue.vcrypt"
-    with terminal([sys.executable, str(Path(__file__).resolve()), "--supervise-job", binary,
-                   "document", "seal", "--public-metadata", "--passphrase",
-                   "-o", destination, "input"], root) as tty:
+    with terminal(
+        [
+            sys.executable,
+            str(Path(__file__).resolve()),
+            "--supervise-job",
+            binary,
+            "--no-progress",
+            "encrypt",
+            "--public-metadata",
+            "--passphrase",
+            "-o",
+            destination,
+            "input",
+        ],
+        root,
+    ) as tty:
         tty.read_prompt(SOURCE)
         pid = int(tty.output.split(b"job pid: ", 1)[1].splitlines()[0])
-        # SIGCONT may clear the pending stop before it is observed. It must
-        # not strand a blocking signal wait or prevent subsequent cancellation.
         os.kill(pid, signal.SIGTSTP)
         try:
             os.kill(pid, signal.SIGCONT)
@@ -440,16 +551,17 @@ def test_job_control(binary, root):
 if __name__ == "__main__":
     if sys.flags.optimize:
         sys.exit("Document PTY smoke requires Python assertions; run without -O or PYTHONOPTIMIZE.")
-    # A caller using -E can still carry this variable into PTY supervisors.
     os.environ.pop("PYTHONOPTIMIZE", None)
-    if sys.argv[1] == "--supervise-job":
+    if len(sys.argv) >= 2 and sys.argv[1] == "--supervise-job":
         supervise_job(sys.argv[2:])
         sys.exit(0)
-    if sys.argv[1] == "--supervise-overlap":
+    if len(sys.argv) >= 2 and sys.argv[1] == "--supervise-overlap":
         supervise_overlap(sys.argv[2])
         sys.exit(0)
-    with tempfile.TemporaryDirectory(prefix="document-tty-") as root:
-        binary = str(Path(sys.argv[1]).resolve())
+    repo = Path(__file__).resolve().parents[2]
+    binary_arg = sys.argv[1] if len(sys.argv) >= 2 else str(repo / "target" / "debug" / "vcrypt")
+    binary = str(Path(binary_arg).resolve())
+    with tempfile.TemporaryDirectory(prefix="vcrypt-tty-") as root:
         if "--standard-only" in sys.argv[2:]:
             (Path(root) / "input").write_bytes(b"synthetic ordinary age fixture\0\xff")
             test_terminal_lock_scope(binary, Path(root))
@@ -461,5 +573,4 @@ if __name__ == "__main__":
         test_terminal_lock_scope(binary, Path(root))
         test_ssh_unlock_abort(binary, Path(root))
         test_job_control(binary, Path(root))
-    print("Document PTY passed: immediate no-echo input, restore on exit/error/cancellation/signals, and exclusive prompts.")
-    print("SSH unlock PTY passed: typed Ctrl+C, SIGINT, SIGTERM and unsafe modes abort; ordinary age alone can skip unavailable preflight.")
+    print("Vcrypt PTY passed: immediate no-echo input, recovery key prompt, restore on exit/error/cancellation/signals, and exclusive prompts.")

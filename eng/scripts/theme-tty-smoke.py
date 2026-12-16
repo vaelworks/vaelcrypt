@@ -51,12 +51,16 @@ def read_pty(binary, args, env, *, stream, status):
 
 
 def main(binary, work):
-    env = dict(os.environ, XDG_CONFIG_HOME=str(work / "theme-tty"), TERM="xterm-256color",
-               COLORTERM="truecolor")
+    env = dict(
+        os.environ,
+        XDG_CONFIG_HOME=str(work / "theme-tty"),
+        TERM="xterm-256color",
+        COLORTERM="truecolor",
+    )
     env.pop("NO_COLOR", None)
     plain = subprocess.check_output([binary, "--help"], env=env)
     label = b"vcrypt:"
-    invalid = b"vcrypt: invalid arguments; see 'vcrypt --help'\n"
+    invalid = b"vcrypt: unknown subcommand. Run 'vcrypt --help' for usage.\n"
     foreground = b"\x1b[38;2;248;248;248"
     foreground_reset = b"\x1b[39m"
     foreground_background = foreground + b";48;2;16;16;48m"
@@ -80,7 +84,7 @@ def main(binary, work):
     assert not redirected
     actual, redirected = read_pty(binary, ["invalid-command"], env, stream="stdout", status=2)
     assert not actual and redirected == invalid
-    for disabled in (dict(env, NO_COLOR=""), dict(env, TERM="dumb"), dict(env, COLORTERM="")):
+    for disabled in (dict(env, NO_COLOR="1"), dict(env, TERM="dumb"), dict(env, COLORTERM="")):
         actual, redirected = read_pty(binary, ["--help"], disabled, stream="stdout", status=0)
         assert actual == plain and not redirected
 
@@ -93,4 +97,10 @@ def main(binary, work):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], Path(sys.argv[2]))
+    root = Path(__file__).resolve().parents[2]
+    if len(sys.argv) >= 3:
+        main(sys.argv[1], Path(sys.argv[2]))
+    else:
+        binary = sys.argv[1] if len(sys.argv) == 2 else str(root / "target" / "debug" / "vcrypt")
+        with tempfile.TemporaryDirectory(prefix="theme-tty-") as tmp:
+            main(binary, Path(tmp))
