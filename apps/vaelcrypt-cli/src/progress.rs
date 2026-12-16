@@ -203,6 +203,10 @@ fn build_draw_target() -> Option<ProgressDrawTarget> {
 }
 
 #[cfg(windows)]
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "Unix and other-platform build_draw_target variants are fallible"
+)]
 fn build_draw_target() -> Option<ProgressDrawTarget> {
     Some(ProgressDrawTarget::stderr_with_hz(15))
 }

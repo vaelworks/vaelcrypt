@@ -57,6 +57,19 @@ fn age_binaries_available() -> bool {
             .is_ok_and(|s| s.success())
 }
 
+fn age_supports_pq(dir: &TempDir) -> bool {
+    let probe = dir.join("pq-probe.key");
+    let supported = Command::new("age-keygen")
+        .args(["-pq", "-o"])
+        .arg(&probe)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    let _ = fs::remove_file(&probe);
+    supported
+}
+
 #[cfg(unix)]
 fn write_private_file(path: &Path, bytes: &[u8]) {
     use std::os::unix::fs::PermissionsExt;
@@ -81,97 +94,107 @@ fn live_age_cli_bidirectional_pq_classic_and_ssh() {
     let payload: Vec<u8> = (0..150_000usize)
         .map(|i| u8::try_from((i * 13 + 5) & 0xff).unwrap_or(0))
         .collect();
-
-    // 1. Generate PQ key via `age-keygen -pq` -> encrypt in Rust -> decrypt with `age -d`.
-    let pq_key_path = dir.join("age-pq.key");
-    let out = Command::new("age-keygen")
-        .args(["-pq", "-o"])
-        .arg(&pq_key_path)
-        .output()
-        .expect("run age-keygen -pq");
-    assert!(out.status.success(), "age-keygen -pq failed: {out:?}");
-
-    let pq_key_bytes = fs::read(&pq_key_path).expect("read pq key");
-    let pq_ids = Identity::read(pq_key_bytes.as_slice(), None).expect("parse age-keygen -pq key");
-    assert_eq!(pq_ids.len(), 1);
-    let pq_pub = pq_ids[0].public_recipient().expect("pq public");
-    assert!(pq_pub.is_post_quantum());
-
-    for armor in [false, true] {
-        let mut ct = Vec::new();
-        seal_stream(
-            Cursor::new(&payload),
-            &mut ct,
-            &[SealTarget::Recipient(&pq_pub)],
-            EncryptOptions {
-                format: ContainerFormat::Age,
-                armor,
-                ..Default::default()
-            },
-        )
-        .expect("seal age pq");
-
-        let ct_path = dir.join(if armor {
-            "rust-pq.age.asc"
-        } else {
-            "rust-pq.age"
-        });
-        let pt_path = dir.join("rust-pq.out");
-        fs::write(&ct_path, &ct).expect("write ct");
-
-        let dec = Command::new("age")
-            .arg("-d")
-            .arg("-i")
-            .arg(&pq_key_path)
-            .arg("-o")
-            .arg(&pt_path)
-            .arg(&ct_path)
-            .output()
-            .expect("age -d");
-        assert!(
-            dec.status.success(),
-            "age -d PQ failed (armor={armor}): {dec:?}"
-        );
-        assert_eq!(fs::read(&pt_path).expect("read pt"), payload);
-    }
-
-    // 2. Generate PQ key in Rust -> encrypt with `age -r <age1pq1...> [-a]` -> inspect + open in Rust.
-    let rust_pq = generate_key(KeyGenKind::AgePq).expect("rust pq keygen");
-    let rust_pq_id = Identity::parse_age(rust_pq.private_pem_or_bech32.as_str().unwrap()).unwrap();
     let plain_path = dir.join("plain.bin");
     fs::write(&plain_path, &payload).expect("write plain");
 
-    for armor in [false, true] {
-        let cli_ct_path = dir.join(if armor {
-            "cli-pq.age.asc"
-        } else {
-            "cli-pq.age"
-        });
-        let mut cmd = Command::new("age");
-        cmd.arg("-r").arg(rust_pq.public.as_str());
-        if armor {
-            cmd.arg("-a");
+    // 1. & 2. PQ bidirectional tests when installed `age-keygen` supports `-pq` (`age >= 1.3.0`).
+    let pq_target = if age_supports_pq(&dir) {
+        // 1. Generate PQ key via `age-keygen -pq` -> encrypt in Rust -> decrypt with `age -d`.
+        let pq_key_path = dir.join("age-pq.key");
+        let out = Command::new("age-keygen")
+            .args(["-pq", "-o"])
+            .arg(&pq_key_path)
+            .output()
+            .expect("run age-keygen -pq");
+        assert!(out.status.success(), "age-keygen -pq failed: {out:?}");
+
+        let pq_key_bytes = fs::read(&pq_key_path).expect("read pq key");
+        let pq_ids =
+            Identity::read(pq_key_bytes.as_slice(), None).expect("parse age-keygen -pq key");
+        assert_eq!(pq_ids.len(), 1);
+        let pq_pub = pq_ids[0].public_recipient().expect("pq public");
+        assert!(pq_pub.is_post_quantum());
+
+        for armor in [false, true] {
+            let mut ct = Vec::new();
+            seal_stream(
+                Cursor::new(&payload),
+                &mut ct,
+                &[SealTarget::Recipient(&pq_pub)],
+                EncryptOptions {
+                    format: ContainerFormat::Age,
+                    armor,
+                    ..Default::default()
+                },
+            )
+            .expect("seal age pq");
+
+            let ct_path = dir.join(if armor {
+                "rust-pq.age.asc"
+            } else {
+                "rust-pq.age"
+            });
+            let pt_path = dir.join("rust-pq.out");
+            fs::write(&ct_path, &ct).expect("write ct");
+
+            let dec = Command::new("age")
+                .arg("-d")
+                .arg("-i")
+                .arg(&pq_key_path)
+                .arg("-o")
+                .arg(&pt_path)
+                .arg(&ct_path)
+                .output()
+                .expect("age -d");
+            assert!(
+                dec.status.success(),
+                "age -d PQ failed (armor={armor}): {dec:?}"
+            );
+            assert_eq!(fs::read(&pt_path).expect("read pt"), payload);
         }
-        cmd.arg("-o").arg(&cli_ct_path).arg(&plain_path);
-        let enc = cmd.output().expect("age -e pq");
-        assert!(enc.status.success(), "age -e PQ failed: {enc:?}");
 
-        let cli_ct = fs::read(&cli_ct_path).expect("read cli ct");
-        let inspected = inspect_stream(Cursor::new(&cli_ct), &OpenLimits::default()).unwrap();
-        assert_eq!(inspected.format, ContainerFormat::Age);
-        assert_eq!(inspected.armored, armor);
-        assert_eq!(inspected.pqc_assessment, PqcAssessment::PostQuantum);
+        // 2. Generate PQ key in Rust -> encrypt with `age -r <age1pq1...> [-a]` -> inspect + open in Rust.
+        let rust_pq = generate_key(KeyGenKind::AgePq).expect("rust pq keygen");
+        let rust_pq_id =
+            Identity::parse_age(rust_pq.private_pem_or_bech32.as_str().unwrap()).unwrap();
 
-        let mut decrypted = Vec::new();
-        open_stream(
-            Cursor::new(&cli_ct),
-            &mut decrypted,
-            &[UnlockCredential::Identity(&rust_pq_id)],
-            DecryptOptions::default(),
-        )
-        .expect("open_stream cli pq");
-        assert_eq!(decrypted, payload);
-    }
+        for armor in [false, true] {
+            let cli_ct_path = dir.join(if armor {
+                "cli-pq.age.asc"
+            } else {
+                "cli-pq.age"
+            });
+            let mut cmd = Command::new("age");
+            cmd.arg("-r").arg(rust_pq.public.as_str());
+            if armor {
+                cmd.arg("-a");
+            }
+            cmd.arg("-o").arg(&cli_ct_path).arg(&plain_path);
+            let enc = cmd.output().expect("age -e pq");
+            assert!(enc.status.success(), "age -e PQ failed: {enc:?}");
+
+            let cli_ct = fs::read(&cli_ct_path).expect("read cli ct");
+            let inspected = inspect_stream(Cursor::new(&cli_ct), &OpenLimits::default()).unwrap();
+            assert_eq!(inspected.format, ContainerFormat::Age);
+            assert_eq!(inspected.armored, armor);
+            assert_eq!(inspected.pqc_assessment, PqcAssessment::PostQuantum);
+
+            let mut decrypted = Vec::new();
+            open_stream(
+                Cursor::new(&cli_ct),
+                &mut decrypted,
+                &[UnlockCredential::Identity(&rust_pq_id)],
+                DecryptOptions::default(),
+            )
+            .expect("open_stream cli pq");
+            assert_eq!(decrypted, payload);
+        }
+
+        Some((pq_key_path, pq_pub))
+    } else {
+        eprintln!("skipping PQ age-cli subtests: installed age-keygen lacks -pq support");
+        None
+    };
 
     // 3. Classical X25519 bidirectional with `age-keygen` & `age`.
     let classic_key_path = dir.join("age-classic.key");
@@ -272,12 +295,17 @@ fn live_age_cli_bidirectional_pq_classic_and_ssh() {
     )
     .unwrap();
 
+    let (export_recipient, export_key_path) = pq_target
+        .as_ref()
+        .map_or((&cl_pub, &classic_key_path), |(path, pub_key)| {
+            (pub_key, path)
+        });
     let mut exported = Vec::new();
     export_to_age_stream(
         Cursor::new(&vcrypt_ct),
         &mut exported,
         &[UnlockCredential::RecoveryKey(&rk)],
-        &[SealTarget::Recipient(&pq_pub)],
+        &[SealTarget::Recipient(export_recipient)],
         ExportToAgeOptions {
             armor: true,
             ..Default::default()
@@ -291,7 +319,7 @@ fn live_age_cli_bidirectional_pq_classic_and_ssh() {
     let dec_exp = Command::new("age")
         .arg("-d")
         .arg("-i")
-        .arg(&pq_key_path)
+        .arg(export_key_path)
         .arg("-o")
         .arg(&exp_out)
         .arg(&exp_path)

@@ -237,6 +237,13 @@ impl ArchiveError {
                 ErrorCode::InvalidArchiveInput,
                 "archive input names collide",
             ),
+            #[cfg(any(
+                target_os = "linux",
+                all(
+                    feature = "experimental-archive-output",
+                    any(target_os = "macos", windows)
+                )
+            ))]
             other => Error::with_source(
                 ErrorCode::InvalidArchiveInput,
                 "archive contains an unsupported input, unsafe name, link, or conflicting entry",

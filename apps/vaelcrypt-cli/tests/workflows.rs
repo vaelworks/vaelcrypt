@@ -27,19 +27,64 @@ fn run_vcrypt(home: &Path, args: &[&str]) -> std::process::Output {
     cmd.args(args).output().unwrap()
 }
 
-fn generate_pq_identity(home: &Path, dir: &Path, name: &str) -> (PathBuf, String) {
+fn generate_identity(
+    home: &Path,
+    dir: &Path,
+    name: &str,
+    kind: vaelcrypt::KeyGenKind,
+    cli_args: &[&str],
+) -> (PathBuf, String) {
     let id_path = dir.join(name);
-    let out = run_vcrypt(
-        home,
-        &["key", "generate", "age", "-o", id_path.to_str().unwrap()],
-    );
-    assert!(
-        out.status.success(),
-        "key generate failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let pubkey = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+    let mut args = vec!["key", "generate"];
+    args.extend_from_slice(cli_args);
+    args.push("-o");
+    args.push(id_path.to_str().unwrap());
+    let out = run_vcrypt(home, &args);
+    if vaelcrypt::PRIVATE_OUTPUT_AVAILABLE {
+        assert!(
+            out.status.success(),
+            "key generate failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let pubkey = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+        (id_path, pubkey)
+    } else {
+        assert!(
+            !out.status.success(),
+            "expected key generate -o to fail closed when PRIVATE_OUTPUT_AVAILABLE is false"
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("VCRYPT_E_PRIVATE_OUTPUT_UNSUPPORTED"),
+            "expected VCRYPT_E_PRIVATE_OUTPUT_UNSUPPORTED in stderr, got: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!id_path.exists());
+        let generated = vaelcrypt::generate_key(kind).unwrap();
+        let mut bytes = generated.private_pem_or_bech32.expose().to_vec();
+        if !bytes.ends_with(b"\n") {
+            bytes.push(b'\n');
+        }
+        fs::write(&id_path, &bytes).unwrap();
+        (id_path, generated.public.as_str().to_owned())
+    }
+}
+
+fn generate_pq_identity(home: &Path, dir: &Path, name: &str) -> (PathBuf, String) {
+    let (id_path, pubkey) =
+        generate_identity(home, dir, name, vaelcrypt::KeyGenKind::AgePq, &["age"]);
     assert!(pubkey.starts_with("age1pq1"));
+    (id_path, pubkey)
+}
+
+fn generate_classic_identity(home: &Path, dir: &Path, name: &str) -> (PathBuf, String) {
+    let (id_path, pubkey) = generate_identity(
+        home,
+        dir,
+        name,
+        vaelcrypt::KeyGenKind::AgeClassic,
+        &["age", "--classic", "--no-pq-warn"],
+    );
+    assert!(pubkey.starts_with("age1") && !pubkey.starts_with("age1pq1"));
     (id_path, pubkey)
 }
 
@@ -119,12 +164,37 @@ fn default_vcrypt_encrypt_inspect_decrypt_and_export_age_roundtrip() {
             vcrypt_path.to_str().unwrap(),
         ],
     );
-    assert!(
-        dec.status.success(),
-        "decrypt with recovery key failed: {}",
-        String::from_utf8_lossy(&dec.stderr)
-    );
-    assert_eq!(fs::read(&dec_rk).unwrap(), payload);
+    if vaelcrypt::PRIVATE_OUTPUT_AVAILABLE {
+        assert!(
+            dec.status.success(),
+            "decrypt with recovery key failed: {}",
+            String::from_utf8_lossy(&dec.stderr)
+        );
+        assert_eq!(fs::read(&dec_rk).unwrap(), payload);
+    } else {
+        assert!(!dec.status.success());
+        assert!(
+            String::from_utf8_lossy(&dec.stderr).contains("VCRYPT_E_PRIVATE_OUTPUT_UNSUPPORTED")
+        );
+        assert!(!dec_rk.exists());
+        let dec_stdout = run_vcrypt(
+            &home,
+            &[
+                "decrypt",
+                "--recovery-key-file",
+                rk_file.to_str().unwrap(),
+                "-o",
+                "-",
+                vcrypt_path.to_str().unwrap(),
+            ],
+        );
+        assert!(
+            dec_stdout.status.success(),
+            "decrypt -o - with recovery key failed: {}",
+            String::from_utf8_lossy(&dec_stdout.stderr)
+        );
+        assert_eq!(dec_stdout.stdout, payload);
+    }
 
     // Default decrypt strips .vcrypt suffix (to non-existing path)
     fs::remove_file(&plain).unwrap();
@@ -137,8 +207,30 @@ fn default_vcrypt_encrypt_inspect_decrypt_and_export_age_roundtrip() {
             vcrypt_path.to_str().unwrap(),
         ],
     );
-    assert!(dec_default.status.success());
-    assert_eq!(fs::read(&plain).unwrap(), payload);
+    if vaelcrypt::PRIVATE_OUTPUT_AVAILABLE {
+        assert!(dec_default.status.success());
+        assert_eq!(fs::read(&plain).unwrap(), payload);
+    } else {
+        assert!(!dec_default.status.success());
+        assert!(
+            String::from_utf8_lossy(&dec_default.stderr)
+                .contains("VCRYPT_E_PRIVATE_OUTPUT_UNSUPPORTED")
+        );
+        assert!(!plain.exists());
+        let dec_stdout = run_vcrypt(
+            &home,
+            &[
+                "decrypt",
+                "-i",
+                alice_id.to_str().unwrap(),
+                "-o",
+                "-",
+                vcrypt_path.to_str().unwrap(),
+            ],
+        );
+        assert!(dec_stdout.status.success());
+        assert_eq!(dec_stdout.stdout, payload);
+    }
 
     // Export .vcrypt v1 directly to .age for Bob
     let exported = tmp.path().join("for-bob.age");
@@ -181,8 +273,30 @@ fn default_vcrypt_encrypt_inspect_decrypt_and_export_age_roundtrip() {
             exported.to_str().unwrap(),
         ],
     );
-    assert!(dec_bob.status.success());
-    assert_eq!(fs::read(&bob_out).unwrap(), payload);
+    if vaelcrypt::PRIVATE_OUTPUT_AVAILABLE {
+        assert!(dec_bob.status.success());
+        assert_eq!(fs::read(&bob_out).unwrap(), payload);
+    } else {
+        assert!(!dec_bob.status.success());
+        assert!(
+            String::from_utf8_lossy(&dec_bob.stderr)
+                .contains("VCRYPT_E_PRIVATE_OUTPUT_UNSUPPORTED")
+        );
+        assert!(!bob_out.exists());
+        let dec_bob_stdout = run_vcrypt(
+            &home,
+            &[
+                "decrypt",
+                "-i",
+                bob_id.to_str().unwrap(),
+                "-o",
+                "-",
+                exported.to_str().unwrap(),
+            ],
+        );
+        assert!(dec_bob_stdout.status.success());
+        assert_eq!(dec_bob_stdout.stdout, payload);
+    }
 }
 
 #[test]
@@ -191,23 +305,8 @@ fn format_age_armored_and_binary_interop_with_system_age() {
     let home = tmp.path().join("home");
     fs::create_dir_all(&home).unwrap();
 
-    // Generate a classical X25519 key for stock `age 1.3.2` interop.
-    let id_path = tmp.path().join("classic.key");
-    let gen_out = run_vcrypt(
-        &home,
-        &[
-            "key",
-            "generate",
-            "age",
-            "--classic",
-            "--no-pq-warn",
-            "-o",
-            id_path.to_str().unwrap(),
-        ],
-    );
-    assert!(gen_out.status.success());
-    let pubkey = String::from_utf8(gen_out.stdout).unwrap().trim().to_owned();
-    assert!(pubkey.starts_with("age1") && !pubkey.starts_with("age1pq1"));
+    // Generate a classical X25519 key for stock `age` interop.
+    let (id_path, pubkey) = generate_classic_identity(&home, tmp.path(), "classic.key");
 
     let plain = tmp.path().join("msg.txt");
     fs::write(&plain, b"hello stock age").unwrap();
@@ -260,21 +359,38 @@ fn format_age_armored_and_binary_interop_with_system_age() {
             .unwrap();
         assert!(sys_enc.status.success());
 
-        let vcrypt_dec = tmp.path().join("from-age.txt");
-        let dec = run_vcrypt(
-            &home,
-            &[
-                "decrypt",
-                "--no-pq-warn",
-                "-i",
-                id_path.to_str().unwrap(),
-                "-o",
-                vcrypt_dec.to_str().unwrap(),
-                sys_age_file.to_str().unwrap(),
-            ],
-        );
-        assert!(dec.status.success());
-        assert_eq!(fs::read(&vcrypt_dec).unwrap(), b"hello stock age");
+        if vaelcrypt::PRIVATE_OUTPUT_AVAILABLE {
+            let vcrypt_dec = tmp.path().join("from-age.txt");
+            let dec = run_vcrypt(
+                &home,
+                &[
+                    "decrypt",
+                    "--no-pq-warn",
+                    "-i",
+                    id_path.to_str().unwrap(),
+                    "-o",
+                    vcrypt_dec.to_str().unwrap(),
+                    sys_age_file.to_str().unwrap(),
+                ],
+            );
+            assert!(dec.status.success());
+            assert_eq!(fs::read(&vcrypt_dec).unwrap(), b"hello stock age");
+        } else {
+            let dec = run_vcrypt(
+                &home,
+                &[
+                    "decrypt",
+                    "--no-pq-warn",
+                    "-i",
+                    id_path.to_str().unwrap(),
+                    "-o",
+                    "-",
+                    sys_age_file.to_str().unwrap(),
+                ],
+            );
+            assert!(dec.status.success());
+            assert_eq!(dec.stdout, b"hello stock age");
+        }
     }
 }
 
@@ -289,26 +405,7 @@ fn key_and_list_crud_and_resolve_with_group_alias() {
 
     let (_, alice_pq) = generate_pq_identity(&home, tmp.path(), "alice.key");
     let (_, alice_pq_2) = generate_pq_identity(&home, tmp.path(), "alice2.key");
-    let (_, bob_classic) = {
-        let id_path = tmp.path().join("bob.key");
-        let out = run_vcrypt(
-            &home,
-            &[
-                "key",
-                "generate",
-                "age",
-                "--classic",
-                "--no-pq-warn",
-                "-o",
-                id_path.to_str().unwrap(),
-            ],
-        );
-        assert!(out.status.success());
-        (
-            id_path,
-            String::from_utf8(out.stdout).unwrap().trim().to_owned(),
-        )
-    };
+    let (_, bob_classic) = generate_classic_identity(&home, tmp.path(), "bob.key");
 
     // Positional add + --append + --name form
     assert!(
@@ -493,7 +590,7 @@ fn stdin_stdout_and_non_utf8_osstring_paths_work() {
     assert!(dec_out.status.success());
     assert_eq!(dec_out.stdout, b"piped-data");
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         use std::{ffi::OsString, os::unix::ffi::OsStringExt};
 
@@ -537,8 +634,9 @@ fn stdin_stdout_and_non_utf8_osstring_paths_work() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
-fn key_self_lifecycle_and_encrypted_ssh_key_public_work() {
+fn key_self_lifecycle_works() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().join("home");
     fs::create_dir_all(&home).unwrap();
@@ -602,6 +700,14 @@ fn key_self_lifecycle_and_encrypted_ssh_key_public_work() {
             .unwrap()
             .contains("No own public key configured.")
     );
+}
+
+#[test]
+fn encrypted_ssh_key_public_and_preview_rejection_work() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let (_peer_id, peer_pub) = generate_pq_identity(&home, tmp.path(), "peer.key");
 
     // `vcrypt key public` extracts unverified SSH public key from passphrase-protected OpenSSH PEM.
     let encrypted_ssh_pem = "\

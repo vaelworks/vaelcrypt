@@ -5,7 +5,6 @@
 use std::{
     fs,
     io::Write,
-    os::unix::fs::PermissionsExt,
     path::Path,
     process::{Command, Stdio},
 };
@@ -22,12 +21,27 @@ use vaelcrypt::{
     fetch_keys, generate_key, inspect_file, inspect_stream, open_stream, seal_stream,
 };
 
+#[cfg(unix)]
 fn private_dir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
     let home = std::env::home_dir().expect("home directory");
     tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(home)
         .unwrap()
+}
+
+#[cfg(not(unix))]
+fn private_dir() -> tempfile::TempDir {
+    tempfile::TempDir::new().unwrap()
+}
+
+fn assert_expected_ciphertext_publication(publication: Publication) {
+    if cfg!(unix) {
+        assert_eq!(publication, Publication::Synced);
+    } else {
+        assert_eq!(publication, Publication::DurabilityUnconfirmed);
+    }
 }
 
 fn seven_zip_tests(archive: &Path, password: &str) -> bool {
@@ -90,7 +104,7 @@ fn end_to_end_vcrypt_v1_parallel_multislot_inspect_export_age_and_age_variants()
     )
     .unwrap();
 
-    assert_eq!(seal_report.publication, Publication::Synced);
+    assert_expected_ciphertext_publication(seal_report.publication);
     assert_eq!(seal_report.input_bytes, payload.len() as u64);
     assert_eq!(seal_report.seal.format, ContainerFormat::VcryptV1);
     assert!(seal_report.seal.classical_warning.is_none());
@@ -116,27 +130,59 @@ fn end_to_end_vcrypt_v1_parallel_multislot_inspect_export_age_and_age_variants()
     assert_eq!(meta.created_unix_secs, Some(1_700_000_000));
     assert_eq!(meta.mime_type.as_deref(), Some("application/octet-stream"));
 
+    if !vaelcrypt::PRIVATE_OUTPUT_AVAILABLE {
+        let blocked = dir.path().join("unsupported-out.bin");
+        let err = decrypt_file(
+            &vcrypt_path,
+            &blocked,
+            &[UnlockCredential::Identity(&pq_id)],
+            DecryptOptions::default(),
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::PrivateOutputUnsupported);
+        assert!(!blocked.exists());
+    }
+
     // Decrypt using each of the 3 heterogeneous credentials (PQ identity, passphrase, VCR1 recovery).
     for (label, cred) in [
         ("pq", UnlockCredential::Identity(&pq_id)),
         ("pass", UnlockCredential::Passphrase(&passphrase)),
         ("recovery", UnlockCredential::RecoveryKey(&recovery_parsed)),
     ] {
-        let out_path = dir.path().join(format!("restored-{label}.bin"));
         let mut dec_events = Vec::new();
-        let open_report = decrypt_file(
-            &vcrypt_path,
-            &out_path,
-            &[cred],
-            DecryptOptions {
-                progress: Some(&mut |ev| dec_events.push(ev)),
-                ..DecryptOptions::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(open_report.open.format, ContainerFormat::VcryptV1);
-        assert_eq!(open_report.open.pqc.assessment, PqcAssessment::PostQuantum);
-        assert_eq!(fs::read(&out_path).unwrap(), payload);
+        if vaelcrypt::PRIVATE_OUTPUT_AVAILABLE {
+            let out_path = dir.path().join(format!("restored-{label}.bin"));
+            let open_report = decrypt_file(
+                &vcrypt_path,
+                &out_path,
+                &[cred],
+                DecryptOptions {
+                    progress: Some(&mut |ev| dec_events.push(ev)),
+                    ..DecryptOptions::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(open_report.open.format, ContainerFormat::VcryptV1);
+            assert_eq!(open_report.open.pqc.assessment, PqcAssessment::PostQuantum);
+            assert_eq!(fs::read(&out_path).unwrap(), payload);
+        } else {
+            let ct_len = fs::metadata(&vcrypt_path).unwrap().len();
+            let mut opened = Vec::new();
+            let open_report = open_stream(
+                fs::File::open(&vcrypt_path).unwrap(),
+                &mut opened,
+                &[cred],
+                DecryptOptions {
+                    known_ciphertext_bytes: Some(ct_len),
+                    progress: Some(&mut |ev| dec_events.push(ev)),
+                    ..DecryptOptions::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(open_report.format, ContainerFormat::VcryptV1);
+            assert_eq!(open_report.pqc.assessment, PqcAssessment::PostQuantum);
+            assert_eq!(opened, payload);
+        }
         assert!(
             dec_events
                 .iter()
@@ -150,16 +196,30 @@ fn end_to_end_vcrypt_v1_parallel_multislot_inspect_export_age_and_age_variants()
     tampered[last] ^= 0xFF;
     let tampered_path = dir.path().join("tampered.vcrypt");
     fs::write(&tampered_path, tampered).unwrap();
-    let bad_out = dir.path().join("should-not-exist.bin");
-    let err = decrypt_file(
-        &tampered_path,
-        &bad_out,
-        &[UnlockCredential::Identity(&pq_id)],
-        DecryptOptions::default(),
-    )
-    .unwrap_err();
-    assert_eq!(err.code(), ErrorCode::AuthenticationFailed);
-    assert!(!bad_out.exists());
+    if vaelcrypt::PRIVATE_OUTPUT_AVAILABLE {
+        let bad_out = dir.path().join("should-not-exist.bin");
+        let err = decrypt_file(
+            &tampered_path,
+            &bad_out,
+            &[UnlockCredential::Identity(&pq_id)],
+            DecryptOptions::default(),
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::AuthenticationFailed);
+        assert!(!bad_out.exists());
+    } else {
+        let err = open_stream(
+            fs::File::open(&tampered_path).unwrap(),
+            &mut Vec::new(),
+            &[UnlockCredential::Identity(&pq_id)],
+            DecryptOptions::default(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.code(),
+            vaelcrypt::crypto::ErrorCode::AuthenticationFailed
+        );
+    }
 
     // Stream .vcrypt v1 -> standard .age (binary and armored) with zero plaintext staging.
     let export_key = generate_key(KeyGenKind::AgePq).unwrap();
@@ -178,22 +238,34 @@ fn end_to_end_vcrypt_v1_parallel_multislot_inspect_export_age_and_age_variants()
             },
         )
         .unwrap();
-        assert_eq!(export_report.publication, Publication::Synced);
+        assert_expected_ciphertext_publication(export_report.publication);
         assert_eq!(export_report.seal.format, ContainerFormat::Age);
 
         let inspect_age = inspect_file(&exported_path, &OpenLimits::default()).unwrap();
         assert_eq!(inspect_age.format, ContainerFormat::Age);
         assert_eq!(inspect_age.armored, armor);
 
-        let dec_path = dir.path().join(format!("{name}.dec"));
-        decrypt_file(
-            &exported_path,
-            &dec_path,
-            &[UnlockCredential::Identity(&export_id)],
-            DecryptOptions::default(),
-        )
-        .unwrap();
-        assert_eq!(fs::read(&dec_path).unwrap(), payload);
+        if vaelcrypt::PRIVATE_OUTPUT_AVAILABLE {
+            let dec_path = dir.path().join(format!("{name}.dec"));
+            decrypt_file(
+                &exported_path,
+                &dec_path,
+                &[UnlockCredential::Identity(&export_id)],
+                DecryptOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(fs::read(&dec_path).unwrap(), payload);
+        } else {
+            let mut opened = Vec::new();
+            open_stream(
+                fs::File::open(&exported_path).unwrap(),
+                &mut opened,
+                &[UnlockCredential::Identity(&export_id)],
+                DecryptOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(opened, payload);
+        }
     }
 
     // Direct .age encrypt + decrypt (binary and armored).
@@ -213,15 +285,27 @@ fn end_to_end_vcrypt_v1_parallel_multislot_inspect_export_age_and_age_variants()
         )
         .unwrap();
         assert_eq!(rep.seal.format, ContainerFormat::Age);
-        let out_plain = dir.path().join(format!("direct-{armor}.txt"));
-        decrypt_file(
-            &out_age,
-            &out_plain,
-            &[UnlockCredential::Identity(&pq_id)],
-            DecryptOptions::default(),
-        )
-        .unwrap();
-        assert_eq!(fs::read(&out_plain).unwrap(), b"direct age check");
+        if vaelcrypt::PRIVATE_OUTPUT_AVAILABLE {
+            let out_plain = dir.path().join(format!("direct-{armor}.txt"));
+            decrypt_file(
+                &out_age,
+                &out_plain,
+                &[UnlockCredential::Identity(&pq_id)],
+                DecryptOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(fs::read(&out_plain).unwrap(), b"direct age check");
+        } else {
+            let mut out_plain = Vec::new();
+            open_stream(
+                fs::File::open(&out_age).unwrap(),
+                &mut out_plain,
+                &[UnlockCredential::Identity(&pq_id)],
+                DecryptOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(out_plain, b"direct age check");
+        }
     }
 }
 
@@ -354,32 +438,44 @@ fn facade_archive_tree_and_flat_roundtrips_for_vcrypt_and_age() {
             },
         )
         .unwrap();
-        assert_eq!(created.publication, Publication::Synced);
+        assert_expected_ciphertext_publication(created.publication);
         assert_eq!(created.seal.format, format);
 
         let out_dir = dir.path().join(format!("out-{label}"));
-        let extracted = extract_archive(
-            fs::File::open(&arc_path).unwrap(),
-            &out_dir,
-            &[UnlockCredential::Identity(&id)],
-            DecryptOptions::default(),
-        )
-        .unwrap();
-        assert_eq!(extracted.publication, Publication::Synced);
-        assert_eq!(extracted.open.format, format);
+        if vaelcrypt::ARCHIVE_OUTPUT_AVAILABLE {
+            let extracted = extract_archive(
+                fs::File::open(&arc_path).unwrap(),
+                &out_dir,
+                &[UnlockCredential::Identity(&id)],
+                DecryptOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(extracted.publication, Publication::Synced);
+            assert_eq!(extracted.open.format, format);
 
-        if flat {
-            assert_eq!(fs::read(out_dir.join("readme.md")).unwrap(), b"# project\n");
-            assert_eq!(fs::read(out_dir.join("data.bin")).unwrap(), [1, 2, 3, 4]);
+            if flat {
+                assert_eq!(fs::read(out_dir.join("readme.md")).unwrap(), b"# project\n");
+                assert_eq!(fs::read(out_dir.join("data.bin")).unwrap(), [1, 2, 3, 4]);
+            } else {
+                assert_eq!(
+                    fs::read(out_dir.join("project/readme.md")).unwrap(),
+                    b"# project\n"
+                );
+                assert_eq!(
+                    fs::read(out_dir.join("project/sub/data.bin")).unwrap(),
+                    [1, 2, 3, 4]
+                );
+            }
         } else {
-            assert_eq!(
-                fs::read(out_dir.join("project/readme.md")).unwrap(),
-                b"# project\n"
-            );
-            assert_eq!(
-                fs::read(out_dir.join("project/sub/data.bin")).unwrap(),
-                [1, 2, 3, 4]
-            );
+            let err = extract_archive(
+                fs::File::open(&arc_path).unwrap(),
+                &out_dir,
+                &[UnlockCredential::Identity(&id)],
+                DecryptOptions::default(),
+            )
+            .unwrap_err();
+            assert_eq!(err.code(), ErrorCode::ArchiveUnsupported);
+            assert!(!out_dir.exists());
         }
     }
 }
@@ -394,6 +490,21 @@ fn facade_winzip_export_pq_envelope_verification() {
     let pq_id = Identity::parse_age(pq.private_pem_or_bech32.as_str().unwrap()).unwrap();
 
     let out_dir = dir.path().join("zip-bundle");
+    if !vaelcrypt::ARCHIVE_OUTPUT_AVAILABLE {
+        let err = create_encrypted_zip(
+            &[doc],
+            &out_dir,
+            ZipHandoff::Recipients(std::slice::from_ref(&pq.public)),
+            ZipExportOptions {
+                pqc: PqcPolicy::new(PqcEnforcement::StrictAll),
+                ..ZipExportOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::ZipError);
+        assert!(!out_dir.exists());
+        return;
+    }
     let report = create_encrypted_zip(
         &[doc],
         &out_dir,

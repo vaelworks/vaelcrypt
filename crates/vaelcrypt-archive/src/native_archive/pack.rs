@@ -44,7 +44,7 @@ pub(super) struct InputChecks<'a> {
 #[cfg(all(windows, feature = "experimental-library-output"))]
 type WindowsId = (u64, [u8; 16]);
 
-#[cfg(test)]
+#[cfg(all(target_os = "linux", test))]
 pub(crate) fn pack<W: Write>(
     writer: W,
     inputs: &[PathBuf],
@@ -586,6 +586,7 @@ fn verify_tree_dir(
     let check = |stat: rfs::Stat| {
         use std::os::unix::fs::MetadataExt;
         #[allow(
+            clippy::cast_sign_loss,
             clippy::unnecessary_cast,
             reason = "Darwin st_dev is i32 while Linux st_dev is u64"
         )]

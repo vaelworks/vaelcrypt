@@ -152,13 +152,21 @@ fn internal_complete_returns_readonly_candidates_and_never_creates_missing_db() 
     }
     let db = db_dir.join("comp.sqlite3");
     let db_str = db.to_str().unwrap();
-    let key_path = tmp.path().join("k1.key");
-    let gen_out = run_vcrypt(
-        &home,
-        &["key", "generate", "age", "-o", key_path.to_str().unwrap()],
-    );
-    assert!(gen_out.status.success());
-    let pubkey = String::from_utf8(gen_out.stdout).unwrap().trim().to_owned();
+    let pubkey = if vaelcrypt::PRIVATE_OUTPUT_AVAILABLE {
+        let key_path = tmp.path().join("k1.key");
+        let gen_out = run_vcrypt(
+            &home,
+            &["key", "generate", "age", "-o", key_path.to_str().unwrap()],
+        );
+        assert!(gen_out.status.success());
+        String::from_utf8(gen_out.stdout).unwrap().trim().to_owned()
+    } else {
+        vaelcrypt::generate_key(vaelcrypt::KeyGenKind::AgePq)
+            .unwrap()
+            .public
+            .as_str()
+            .to_owned()
+    };
 
     assert!(
         run_vcrypt(&home, &["--db", db_str, "key", "add", "alice", &pubkey])
