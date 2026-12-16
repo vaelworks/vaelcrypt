@@ -63,7 +63,7 @@ fn main() {
         Commands::InternalComplete(args) => {
             completion::run_internal(cli.db.as_deref(), args).map_err(Into::into)
         }
-        Commands::Theme(args) => theme::run(args).map_err(commands::CliError::Message),
+        Commands::Theme(args) => theme::run(args),
     };
 
     if let Err(err) = res {

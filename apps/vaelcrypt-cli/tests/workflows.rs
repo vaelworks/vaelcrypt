@@ -536,3 +536,109 @@ fn stdin_stdout_and_non_utf8_osstring_paths_work() {
         assert_eq!(fs::read(&bad_path).unwrap(), b"non-utf8 path bytes");
     }
 }
+
+#[test]
+fn key_self_lifecycle_and_encrypted_ssh_key_public_work() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+
+    let (self_id, self_pub) = generate_pq_identity(&home, tmp.path(), "self.key");
+    let (_peer_id, peer_pub) = generate_pq_identity(&home, tmp.path(), "peer.key");
+
+    // Initially unconfigured
+    let show0 = run_vcrypt(&home, &["key", "self", "show"]);
+    assert!(show0.status.success());
+    assert!(
+        String::from_utf8(show0.stdout)
+            .unwrap()
+            .contains("No own public key configured.")
+    );
+
+    // Set, show, encrypt (self included automatically), decrypt with self identity, clear
+    let set = run_vcrypt(&home, &["key", "self", "set", &self_pub]);
+    assert!(set.status.success());
+    let show1 = run_vcrypt(&home, &["key", "self", "show"]);
+    assert!(show1.status.success());
+    assert_eq!(String::from_utf8(show1.stdout).unwrap().trim(), self_pub);
+
+    let plain = tmp.path().join("self-msg.txt");
+    fs::write(&plain, b"self-inclusion works").unwrap();
+    let sealed = tmp.path().join("self-msg.vcrypt");
+    let enc = run_vcrypt(
+        &home,
+        &[
+            "encrypt",
+            "--to",
+            &peer_pub,
+            "-o",
+            sealed.to_str().unwrap(),
+            plain.to_str().unwrap(),
+        ],
+    );
+    assert!(enc.status.success());
+
+    let recovered = tmp.path().join("self-msg.out");
+    let dec = run_vcrypt(
+        &home,
+        &[
+            "decrypt",
+            "-i",
+            self_id.to_str().unwrap(),
+            "-o",
+            recovered.to_str().unwrap(),
+            sealed.to_str().unwrap(),
+        ],
+    );
+    assert!(dec.status.success());
+    assert_eq!(fs::read(&recovered).unwrap(), b"self-inclusion works");
+
+    let clear = run_vcrypt(&home, &["key", "self", "clear"]);
+    assert!(clear.status.success());
+    let show2 = run_vcrypt(&home, &["key", "self", "show"]);
+    assert!(show2.status.success());
+    assert!(
+        String::from_utf8(show2.stdout)
+            .unwrap()
+            .contains("No own public key configured.")
+    );
+
+    // `vcrypt key public` extracts unverified SSH public key from passphrase-protected OpenSSH PEM.
+    let encrypted_ssh_pem = "\
+-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABD7udyyi1
+bNnh7c1xKI63yDAAAAEAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIMbJbh4dkewV8RWg
+0jrF4IgvPWB704u0P7wzsqW3CUEZAAAAkEabC6oPCD572LITu2AoJ86FQhVPXws/yP7p6X
+YjGdOjt2OaCyBZ2S+oQJg3soKL1ZoTJi/lT8DgO8wRd8JAAPb5h/PsA+MdkZtgtpWYXZqy
+azfkgLSPsRmzBqXlNZyyuwZZCNJI7ykLxgrgWYVrQ0Nd89piZ5npCw7BaBd5LwRWi2EoD/
+IkIsGSBwty6h0cBQ==
+-----END OPENSSH PRIVATE KEY-----
+";
+    let ssh_pem_path = tmp.path().join("enc_ed25519");
+    fs::write(&ssh_pem_path, encrypted_ssh_pem).unwrap();
+    let pub_out = run_vcrypt(&home, &["key", "public", ssh_pem_path.to_str().unwrap()]);
+    assert!(
+        pub_out.status.success(),
+        "key public failed on encrypted SSH PEM: {}",
+        String::from_utf8_lossy(&pub_out.stderr)
+    );
+    let ssh_pub = String::from_utf8(pub_out.stdout).unwrap();
+    assert!(ssh_pub.trim().starts_with("ssh-ed25519 "));
+
+    // `--preview` is rejected on local `key add <name> <key>`.
+    let db = tmp.path().join("preview.sqlite3");
+    let bad_preview = run_vcrypt(
+        &home,
+        &[
+            "--db",
+            db.to_str().unwrap(),
+            "key",
+            "add",
+            "--preview",
+            "alice",
+            &peer_pub,
+        ],
+    );
+    assert!(!bad_preview.status.success());
+    assert!(!db.exists());
+}

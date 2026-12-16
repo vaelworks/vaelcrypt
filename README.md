@@ -122,10 +122,13 @@ vcrypt key refresh github:alice
 vcrypt key remove --key SHA256:... alice
 
 # Optional self-inclusion public recipient (automatically added unless --no-self)
-# Note: in 0.0.0-alpha.0 the subcommand name is `self-cmd`
-vcrypt key self-cmd set age1pq1...
-vcrypt key self-cmd show
-vcrypt key self-cmd clear
+vcrypt key self set age1pq1...
+vcrypt key self show
+vcrypt key self clear
+
+# Non-mutating forge pin diff preview (JSON or human-readable)
+vcrypt key add --preview --json github:alice
+vcrypt key refresh --preview --json github:alice
 
 # Named recipient lists (`list` and `group` are aliases)
 vcrypt list create eng
@@ -239,7 +242,7 @@ Vaelcrypt separates streaming container cryptography from cross-language single-
 
 | Crate | Memory & Size Model | Format & Interop |
 | --- | --- | --- |
-| [`neotales-crypto-file`](crates/neotales-crypto-file/README.md) | Streaming arbitrary-size files; 256-bit DEK, `256 KiB` tamper-proof AEAD chunks, bounded `rayon` parallelism above `1 MiB` (`<= 16 MiB` in-flight default) | `.vcrypt` v1 (`vectors/vcrypt_v1_vectors.json` + `.vcrypt` fixtures) and `c2sp.org/age` v1 |
+| [`neotales-crypto-file`](crates/neotales-crypto-file/README.md) | Streaming arbitrary-size files; 256-bit DEK, `256 KiB` tamper-proof AEAD chunks, bounded `rayon` parallelism above `1 MiB` (`<= 16 MiB` in-flight default), `0x000A` 16-byte per-slot salt (`AES-256-GCM` & `PBKDF2` slot `0x0007` wire-ready; FIPS 140-3 module validation stays in lab) | `.vcrypt` v1 (`vectors/vcrypt_v1_vectors.json` + `.vcrypt` fixtures) and `c2sp.org/age` v1 |
 | [`neotales-crypto-aesgcm`](crates/neotales-crypto-aesgcm/README.md) | Single-shot in-memory envelopes (`<= 64 MiB` default `OpenLimits::max_input_bytes`) | Byte-for-byte compatible with C# `neotales/dn-crypto` and JS `neotales/js-crypto` (`vectors/vectors.json`) |
 | [`neotales-crypto-aescbc`](crates/neotales-crypto-aescbc/README.md) | Single-shot in-memory envelopes (`<= 64 MiB` input, `<= 1 MiB` metadata) | Encrypt-then-MAC byte-for-byte compatible with `neotales/dn-crypto` and `neotales/js-crypto` (`vectors/vectors.json`) |
 

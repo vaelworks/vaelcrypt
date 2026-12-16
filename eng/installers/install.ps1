@@ -31,6 +31,7 @@ $TestTarTraversal = '1f8b08000000000000ffedd4310e40401085e13d8a13f0c4e23c1bd944b
 $TestTarAbsolute = '1f8b08000000000000ffedd3310e40401085e13d8a1b7864719e956ca2582196fb0b1ad1a8d62afeaf999769e63513dd38076f9292a4d6da734a7a4e49cd2d1ffbaeb2d6144a5bebb2c5d52d469fdcfaa1c18730e52e816c4ad7c7d437deffff99db4635ff0f000000000000000000000000bcd9014324a0cd00280000'
 $TestTarLink = '1f8b08000000000000ffedd4310ec2300c85e11c25477841a13d4f86482002ad9a727f045d5016a62445fdbfe5595eecc5cee13ea768aa92a4c1fb4f4a2a53d2f9ab7ef747e7bdb1aabbd6e699d7b0183599b5439798d2d47b097493ae8f5bed19bfefbfa89de446634fb9c1733af8fd030000000000000000000000e0bfbd00fe74501300280000'
 $TestTarHardlink = '1f8b08000000000000ffedd4310a84400c85e1398a4778c2ac39cf8082c58832a3f717b5596cb61a75f1ff9a17d2244d92c330c5ce1525498df77b4a3aa7a4cf57bdf5adf6de552abbd661c973484e97cc7aa0be8b71bc7b09dca60fa92d3de3f7fd9f6b333357d5f982e7f4f2fb070000000000000000000000c07f5b01c7716a9800280000'
+$TestTarDash = '1f8b08000000000000ffedd43d0a80300c86e11ec50b085fa5ea793a141c2a8ad5fb8bba88a3507fe07d96842cc9f225f97e8cc16425498d737b9574ad92ea53bfcd5beb9c2994f7acc392663f193db2eb83ba10e3f0f611784d99f23f801bf9af2a4bfe9f40fe010000000000000000000000fe6d0577f2383c00280000'
 
 $OnWindows = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
 $RunningMacOS = if ($PSVersionTable.PSEdition -eq 'Core') { $IsMacOS } else { $false }
@@ -207,8 +208,9 @@ function Get-ManifestDigest([string]$Manifest, [string]$ArchiveName) {
 
 function Assert-EntryPath([string]$EntryPath) {
     $Relative = $EntryPath -creplace '\A(\./)+', ''
-    if ($EntryPath -cne './' -and ($Relative -cnotmatch '\A[a-zA-Z0-9._+-]+(/[a-zA-Z0-9._+-]+)*/?\z' -or
-        $Relative -cmatch '(^|/)\.\.?(/|\z)')) {
+    if ($EntryPath -cne './' -and ($EntryPath.StartsWith('-') -or $Relative.StartsWith('-') -or
+        $Relative -cnotmatch '\A[a-zA-Z0-9._+-]+(/[a-zA-Z0-9._+-]+)*/?\z' -or
+        $Relative -cmatch '(^|/)\.\.?(/|\z)' -or $Relative -cmatch '(^|/)-')) {
         throw 'Unsafe archive path (possible traversal)'
     }
 }
@@ -273,11 +275,26 @@ function Get-TarPath {
     return $null
 }
 
-function Read-TarLines([string]$TarPath, [string]$Stage, [string]$Arguments) {
-    $Info = [Diagnostics.ProcessStartInfo]::new($TarPath, $Arguments)
-    $Info.WorkingDirectory = $Stage
+function New-ProcessStartInfo([string]$FilePath, [string]$WorkingDirectory, [string[]]$ArgumentList) {
+    $Info = [Diagnostics.ProcessStartInfo]::new($FilePath)
+    $Info.WorkingDirectory = $WorkingDirectory
     $Info.UseShellExecute = $false
     $Info.RedirectStandardOutput = $true
+    if ($null -ne $Info.PSObject.Properties['ArgumentList']) {
+        foreach ($Arg in $ArgumentList) {
+            $Info.ArgumentList.Add($Arg)
+        }
+    } else {
+        $Quoted = foreach ($Arg in $ArgumentList) {
+            if ($Arg -cmatch '[\s"]') { '"' + ($Arg -replace '"', '\"') + '"' } else { $Arg }
+        }
+        $Info.Arguments = $Quoted -join ' '
+    }
+    $Info
+}
+
+function Read-TarLines([string]$TarPath, [string]$Stage, [string[]]$ArgumentList) {
+    $Info = New-ProcessStartInfo $TarPath $Stage $ArgumentList
     $Process = [Diagnostics.Process]::new()
     $Process.StartInfo = $Info
     $Mem = [IO.MemoryStream]::new()
@@ -345,8 +362,8 @@ function Read-TarLines([string]$TarPath, [string]$Stage, [string]$Arguments) {
 function Read-TarPayload([string]$Stage, [string]$ExpectedBin) {
     $TarPath = Get-TarPath
     if (!$TarPath) { throw 'tar is required to extract tar.gz archives' }
-    $Names = Read-TarLines $TarPath $Stage '-tzPf archive'
-    $Types = Read-TarLines $TarPath $Stage '-tvzPf archive'
+    $Names = Read-TarLines $TarPath $Stage @('-tzPf', 'archive')
+    $Types = Read-TarLines $TarPath $Stage @('-tvzPf', 'archive')
     if ($Names.Count -ne $Types.Count -or $Names.Count -gt 10000) {
         throw 'Invalid archive listings'
     }
@@ -363,10 +380,7 @@ function Read-TarPayload([string]$Stage, [string]$ExpectedBin) {
         }
     }
     if (!$Member) { throw 'Executable not found in archive' }
-    $Info = [Diagnostics.ProcessStartInfo]::new($TarPath, "-xOPzf archive -- $Member")
-    $Info.WorkingDirectory = $Stage
-    $Info.UseShellExecute = $false
-    $Info.RedirectStandardOutput = $true
+    $Info = New-ProcessStartInfo $TarPath $Stage @('-xOPzf', 'archive', '--', $Member)
     $Process = [Diagnostics.Process]::Start($Info)
     try {
         Save-PayloadStream $Process.StandardOutput.BaseStream $Stage
@@ -460,7 +474,7 @@ function Test-ZipArchives([string]$Stage) {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $Sample = [IO.Path]::Combine($Stage, 'sample')
     [IO.File]::WriteAllText($Sample, 'hello')
-    foreach ($Name in @('', '../escape', '/abs', 'C:/drive', 'dir\evil', 'link')) {
+    foreach ($Name in @('', '../escape', '/abs', 'C:/drive', 'dir\evil', '-sample', 'link')) {
         $Archive = [IO.Path]::Combine($Stage, 'archive')
         $Zip = [IO.Compression.ZipFile]::Open($Archive, [IO.Compression.ZipArchiveMode]::Create)
         $Rejection = ''
@@ -500,6 +514,7 @@ function Test-Installer {
         Test-TarArchive $Stage $TestTarAbsolute 'Unsafe archive path (possible traversal)'
         Test-TarArchive $Stage $TestTarLink 'Archive contains a link or special entry'
         Test-TarArchive $Stage $TestTarHardlink 'Archive contains a link or special entry'
+        Test-TarArchive $Stage $TestTarDash 'Unsafe archive path (possible traversal)'
         Write-Output 'Self-test passed (SHA-256, ZIP, tar.gz, and destination reparse guards)'
     } finally { [IO.Directory]::Delete($Stage, $true) }
 }

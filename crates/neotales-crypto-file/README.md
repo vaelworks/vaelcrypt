@@ -7,9 +7,9 @@ Pure-Rust, `#![forbid(unsafe_code)]` streaming file cryptography for `.vcrypt` v
 - **`.vcrypt` v1 chunked 256-bit DEK container (`format_version = 1`):**
   - Single-pass chunked AEAD STREAM (`ChaCha20-Poly1305` / `AES-256-GCM`, default `256 KiB` chunks) with `SHA-256(header)` key-schedule and chunk-AAD binding plus constant-time `confirm_mac` key commitment.
   - Sequential execution below `1 MiB` and bounded `rayon` multi-core batching (`<= OpenLimits::max_in_flight_bytes`, default `16 MiB`) at `>= 1 MiB` (feature `parallel`, enabled by default).
-  - Pure-Rust runtime SIMD dispatch (`AES-NI`/`ARMv8-CE` + `AVX2`/`NEON`), or opt-in `--features fips` (`aws-lc-rs` FIPS 140-3 `AES-256-GCM`, requires `cmake`).
+  - Pure-Rust runtime SIMD dispatch (`AES-NI`/`ARMv8-CE` + `AVX2`/`NEON`); `AES-256-GCM` and PBKDF2-SHA-256 (`0x0007`) are wire-ready while FIPS 140-3 module validation stays in lab per project policy.
 - **Heterogeneous key slots (`0x0001..=0x000A`):**
-  - `AgeMlKem768X25519` (`age1pq1...` via `hpke` X-Wing `ExportOnlyAead`), `AgeX25519`, `SshEd25519`, `SshRsa`, `PassphraseArgon2id`, `PassphraseScrypt`, `PassphrasePbkdf2Sha256`, `Fido2HmacSecret` (`0x0008`, `HmacSecretDevice` trait boundary), `YubiKeyPivTagV2` / `Plugin` (`0x0009`), and `RecoveryKeyV1` (`0x000A`, `VCR1` Bech32m).
+  - `AgeMlKem768X25519` (`age1pq1...` via `hpke` X-Wing `ExportOnlyAead`), `AgeX25519`, `SshEd25519`, `SshRsa`, `PassphraseArgon2id`, `PassphraseScrypt`, `PassphrasePbkdf2Sha256` (`0x0007`), `Fido2HmacSecret` (`0x0008`, `HmacSecretDevice` trait boundary), `YubiKeyPivTagV2` / `Plugin` (`0x0009`), and `RecoveryKeyV1` (`0x000A`, `VCR1` Bech32m with 16-byte per-slot salt).
   - Pre-KDF `OpenLimits` + `KdfBudget` concurrency bounds and OpenSSH `<= 64` bcrypt rounds `DoS` guard (`MAX_SSH_BCRYPT_ROUNDS`).
 - **Standard `.age` interop & streaming export:**
   - Binary and ASCII-armored `.age` via `neotales-age 0.1.0`, auto-detected by `open_stream` and `inspect_stream`.

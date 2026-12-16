@@ -117,6 +117,7 @@ fn show_list(
             Member::Group(value) => writeln!(stdout, "@{value}")?,
             Member::Key(key) if raw_members => writeln!(stdout, "{}", key.as_str())?,
             Member::Key(key) => writeln!(stdout, "{} {}", key.kind(), key.fingerprint())?,
+            _ => writeln!(stdout, "{}", member.to_cli_token())?,
         }
     }
     Ok(())

@@ -39,6 +39,65 @@ fn root_and_subcommands_include_docopt_usage_and_examples() {
         assert!(text.contains("Usage:"), "{sub} --help missing Usage:");
         assert!(text.contains("Examples:"), "{sub} --help missing Examples:");
     }
+
+    let key_help = String::from_utf8(
+        Command::new(VCRYPT)
+            .args(["key", "--help"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert!(key_help.contains("self"), "key --help missing `self`");
+    assert!(
+        !key_help.contains("self-cmd"),
+        "key --help leaked `self-cmd`"
+    );
+
+    let key_self_out = Command::new(VCRYPT)
+        .args(["key", "self", "--help"])
+        .output()
+        .unwrap();
+    assert!(
+        key_self_out.status.success(),
+        "vcrypt key self --help failed"
+    );
+    let key_self_help = String::from_utf8(key_self_out.stdout).unwrap();
+    assert!(key_self_help.contains("Usage:"));
+    for sub in ["set", "show", "clear"] {
+        assert!(
+            key_self_help.contains(sub),
+            "key self --help missing `{sub}`"
+        );
+    }
+
+    for sub in ["encrypt", "archive"] {
+        let help = String::from_utf8(
+            Command::new(VCRYPT)
+                .args([sub, "--help"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        assert!(
+            help.contains("[default: auto]"),
+            "{sub} --help missing [default: auto] on --cipher"
+        );
+    }
+
+    for sub in ["add", "refresh"] {
+        let help = String::from_utf8(
+            Command::new(VCRYPT)
+                .args(["key", sub, "--help"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        assert!(help.contains("--preview"), "key {sub} missing --preview");
+        assert!(help.contains("--json"), "key {sub} missing --json");
+    }
 }
 
 #[test]

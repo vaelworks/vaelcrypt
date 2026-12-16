@@ -8,8 +8,10 @@ use std::{
     path::Path,
 };
 
+use serde::Serialize;
 use vaelcrypt::{
-    Error, ErrorCode, Identity, KeyGenKind, Recipient, RemoteSource, SenderSettings, generate_key,
+    Error, ErrorCode, Identity, KeyGenKind, PinUpdate, Recipient, RemoteSource, SenderSettings,
+    extract_unverified_ssh_public_key, generate_key,
     keybook::{ContactSummary, fetch_keys},
     write_new_file,
 };
@@ -19,7 +21,10 @@ use crate::{
         KeyAddArgs, KeyArgs, KeyCommands, KeyGenerateArgs, KeyKindArg, KeyListArgs, KeyPublicArgs,
         KeyRefreshArgs, KeyRemoveArgs, KeyRenameArgs, KeySelfArgs, KeySelfCommands, KeyShowArgs,
     },
-    commands::{CliError, CliResult, open_keybook, require_confirmation_terminal, review_pins},
+    commands::{
+        CliError, CliResult, open_keybook, require_confirmation_terminal, review_pins,
+        write_pin_diff,
+    },
     pqc_ui::{enforce_or_warn_recipient, resolve_pqc_policy},
     theme::TerminalStyle,
 };
@@ -45,6 +50,14 @@ pub(crate) fn run(
 }
 
 fn run_add(args: &KeyAddArgs, db: Option<&Path>) -> CliResult<()> {
+    if (args.name.is_some() || args.public_key.is_some()) && args.preview {
+        return Err(Error::new(
+            ErrorCode::InvalidInput,
+            "--preview is only valid for forge account imports",
+        )
+        .into());
+    }
+
     if let Some(name) = &args.name {
         if args.public_key.is_some() {
             return Err(Error::new(
@@ -82,8 +95,15 @@ fn run_add(args: &KeyAddArgs, db: Option<&Path>) -> CliResult<()> {
         .into());
     }
 
-    require_confirmation_terminal()?;
     let source: RemoteSource = args.target.parse()?;
+    if args.preview {
+        let fetched = fetch_keys(source)?;
+        let keybook = open_keybook(db)?;
+        let preview = keybook.preview_forge_import(fetched)?;
+        return print_pin_preview(&preview, args.json);
+    }
+
+    require_confirmation_terminal()?;
     let fetched = fetch_keys(source)?;
     let mut keybook = open_keybook(db)?;
     let preview = keybook.preview_forge_import(fetched)?;
@@ -225,12 +245,90 @@ fn run_rename(args: &KeyRenameArgs, db: Option<&Path>) -> CliResult<()> {
 }
 
 fn run_refresh(args: &KeyRefreshArgs, db: Option<&Path>) -> CliResult<()> {
-    require_confirmation_terminal()?;
     let source: RemoteSource = args.account.parse()?;
+    if args.preview {
+        let fetched = fetch_keys(source)?;
+        let keybook = open_keybook(db)?;
+        let preview = keybook.preview_forge_refresh(fetched)?;
+        return print_pin_preview(&preview, args.json);
+    }
+
+    require_confirmation_terminal()?;
     let fetched = fetch_keys(source)?;
     let mut keybook = open_keybook(db)?;
     let preview = keybook.preview_forge_refresh(fetched)?;
     review_pins(&mut keybook, preview)
+}
+
+#[derive(Serialize)]
+struct PinKeyJson {
+    kind: String,
+    fingerprint: String,
+    public_key: String,
+    post_quantum: bool,
+}
+
+#[derive(Serialize)]
+struct PinSkippedJson<'a> {
+    kind: &'a str,
+    count: usize,
+}
+
+#[derive(Serialize)]
+struct PinPreviewJson<'a> {
+    account: String,
+    changed: bool,
+    fetched: Vec<PinKeyJson>,
+    added: Vec<PinKeyJson>,
+    removed: Vec<PinKeyJson>,
+    skipped: Vec<PinSkippedJson<'a>>,
+}
+
+fn to_pin_key_json(key: &Recipient) -> PinKeyJson {
+    PinKeyJson {
+        kind: key.kind().to_string(),
+        fingerprint: key.fingerprint().to_string(),
+        public_key: key.as_str().to_owned(),
+        post_quantum: key.is_post_quantum(),
+    }
+}
+
+fn build_pin_preview_json(update: &PinUpdate) -> PinPreviewJson<'_> {
+    PinPreviewJson {
+        account: update.fetched().source().to_string(),
+        changed: update.changed(),
+        fetched: update
+            .fetched()
+            .keys()
+            .iter()
+            .map(to_pin_key_json)
+            .collect(),
+        added: update.added().iter().map(to_pin_key_json).collect(),
+        removed: update.removed().iter().map(to_pin_key_json).collect(),
+        skipped: update
+            .fetched()
+            .skipped()
+            .iter()
+            .map(|(kind, count)| PinSkippedJson {
+                kind: kind.as_str(),
+                count: *count,
+            })
+            .collect(),
+    }
+}
+
+fn print_pin_preview(update: &PinUpdate, json: bool) -> CliResult<()> {
+    let mut stdout = io::stdout().lock();
+    if !json {
+        write_pin_diff(&mut stdout, update)?;
+        return Ok(());
+    }
+
+    let payload = build_pin_preview_json(update);
+    serde_json::to_writer_pretty(&mut stdout, &payload)
+        .map_err(|err| CliError::Message(format!("JSON serialization failed: {err}")))?;
+    writeln!(stdout)?;
+    Ok(())
 }
 
 fn run_generate(args: &KeyGenerateArgs, style: TerminalStyle, quiet: bool) -> CliResult<()> {
@@ -276,7 +374,8 @@ fn run_public(args: &KeyPublicArgs) -> CliResult<()> {
             Ok(())
         }
         Err(err) if err.code() == vaelcrypt::crypto::ErrorCode::PassphraseMissing => {
-            if let Some(public_key) = err.detail() {
+            let pem_file = File::open(&args.identity_file)?;
+            if let Some(public_key) = extract_unverified_ssh_public_key(pem_file)? {
                 writeln!(stdout, "{public_key}")?;
                 Ok(())
             } else {
@@ -313,5 +412,43 @@ fn run_self(args: &KeySelfArgs, style: TerminalStyle, quiet: bool) -> CliResult<
             settings.clear()?;
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vaelcrypt::keybook::{FetchedKeys, Keybook};
+
+    #[test]
+    fn pin_preview_json_and_diff_do_not_mutate_keybook() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let db = dir.path().join("kb.sqlite3");
+        let book = Keybook::open(&db).unwrap();
+
+        let key = generate_key(KeyGenKind::AgePq).unwrap();
+        let body = format!("{}\n", key.public.as_str());
+        let fetched = FetchedKeys::parse("github:alice".parse().unwrap(), body.as_bytes()).unwrap();
+        let preview = book.preview_forge_import(fetched).unwrap();
+
+        let json_val = serde_json::to_value(build_pin_preview_json(&preview)).unwrap();
+        assert_eq!(json_val["account"], "github:alice");
+        assert_eq!(json_val["changed"], true);
+        assert_eq!(json_val["added"].as_array().unwrap().len(), 1);
+        assert_eq!(json_val["added"][0]["public_key"], key.public.as_str());
+        assert_eq!(json_val["removed"].as_array().unwrap().len(), 0);
+
+        let mut text = Vec::new();
+        write_pin_diff(&mut text, &preview).unwrap();
+        let diff = String::from_utf8(text).unwrap();
+        assert!(diff.contains("Account: github:alice"));
+        assert!(diff.contains("+ "));
+
+        assert_eq!(book.list_contacts(None).unwrap().len(), 0);
     }
 }
