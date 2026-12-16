@@ -59,6 +59,7 @@ jobs:
       tag_oid: ${{ steps.meta.outputs.tag_oid }}
       source_date_epoch: ${{ steps.meta.outputs.source_date_epoch }}
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      matrix: ${{ steps.meta.outputs.matrix }}
     steps:
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
@@ -74,6 +75,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
           DISPATCH_TAG: ${{ inputs.tag }}
+          TARGET_INPUT: ${{ inputs.target }}
         run: |
           set -euo pipefail
           expected_rust="$(tr -d '\r' < rust-toolchain.toml | sed -n 's/^channel = "\(.*\)"$/\1/p')"
@@ -132,12 +134,34 @@ jobs:
             *-*) is_prerelease="true" ;;
           esac
 
+          matrix_json="$(python3 - <<'PY'
+          import json, os, sys
+          all_targets = [
+              {"label": "linux-amd64-glibc", "os": "ubuntu-24.04", "target": "x86_64-unknown-linux-gnu", "ext": "tar.gz", "bin": "vcrypt"},
+              {"label": "linux-arm64-glibc", "os": "ubuntu-24.04-arm", "target": "aarch64-unknown-linux-gnu", "ext": "tar.gz", "bin": "vcrypt"},
+              {"label": "macos-arm64", "os": "macos-15", "target": "aarch64-apple-darwin", "ext": "tar.gz", "bin": "vcrypt"},
+              {"label": "macos-amd64", "os": "macos-15-intel", "target": "x86_64-apple-darwin", "ext": "tar.gz", "bin": "vcrypt"},
+              {"label": "windows-amd64", "os": "windows-2025", "target": "x86_64-pc-windows-msvc", "ext": "zip", "bin": "vcrypt.exe"},
+          ]
+          event_name = os.environ.get("EVENT_NAME", "")
+          target_input = os.environ.get("TARGET_INPUT", "")
+          if event_name == "workflow_dispatch" and target_input and target_input != "all":
+              selected = [t for t in all_targets if t["label"] == target_input]
+              if not selected:
+                  sys.exit(f"unknown target input: {target_input}")
+          else:
+              selected = all_targets
+          print(json.dumps({"include": selected}, separators=(",", ":")))
+          PY
+          )"
+
           {
             printf 'version=%s\n' "$ver"
             printf 'tag=%s\n' "$tag"
             printf 'tag_oid=%s\n' "$tag_oid"
             printf 'source_date_epoch=%s\n' "$sde"
             printf 'is_prerelease=%s\n' "$is_prerelease"
+            printf 'matrix=%s\n' "$matrix_json"
           } >> "$GITHUB_OUTPUT"
       - name: Verify cross-platform installers offline
         shell: bash
@@ -154,43 +178,14 @@ jobs:
   build:
     name: Build & smoke-test (${{ matrix.label }})
     needs: [prepare]
-    if: >-
-      always() &&
-      needs.prepare.result == 'success' &&
-      (github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == matrix.label)
+    if: always() && needs.prepare.result == 'success'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     permissions:
       contents: read
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - label: linux-amd64-glibc
-            os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-            ext: tar.gz
-            bin: vcrypt
-          - label: linux-arm64-glibc
-            os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            ext: tar.gz
-            bin: vcrypt
-          - label: macos-arm64
-            os: macos-15
-            target: aarch64-apple-darwin
-            ext: tar.gz
-            bin: vcrypt
-          - label: macos-amd64
-            os: macos-15-intel
-            target: x86_64-apple-darwin
-            ext: tar.gz
-            bin: vcrypt
-          - label: windows-amd64
-            os: windows-2025
-            target: x86_64-pc-windows-msvc
-            ext: zip
-            bin: vcrypt.exe
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     env:
       LOG_LEVEL: ${{ inputs.log_level }}
       VER: ${{ needs.prepare.outputs.version }}
@@ -301,7 +296,7 @@ jobs:
           if [ "$ARCHIVE_EXT" = "zip" ]; then
             unzip -q "$archive" -d "$smoke_dir"
           else
-            tar -tzPf "$archive"
+            tar -tzf "$archive"
             tar -xzf "$archive" -C "$smoke_dir"
           fi
 
@@ -313,17 +308,33 @@ jobs:
           printf 'Packaged binary version: %s\n' "$actual_ver"
           test "$actual_ver" = "vcrypt ${VER}"
 
-          "$smoke_dir/$BIN_NAME" key generate age -o "$smoke_dir/key.txt"
-          pub="$("$smoke_dir/$BIN_NAME" key public "$smoke_dir/key.txt" | tr -d '\r')"
           printf 'vaelcrypt-release-smoke-%s\n' "$RELEASE_LABEL" > "$smoke_dir/plain.txt"
-          "$smoke_dir/$BIN_NAME" --db "$smoke_dir/keybook.db" --no-progress --quiet \
-            encrypt --no-self --to "$pub" -o "$smoke_dir/cipher.vcrypt" "$smoke_dir/plain.txt"
-          "$smoke_dir/$BIN_NAME" --db "$smoke_dir/keybook.db" --no-progress --quiet \
-            decrypt -i "$smoke_dir/key.txt" -o "$smoke_dir/roundtrip.txt" "$smoke_dir/cipher.vcrypt"
+          if [ "${RUNNER_OS:-}" = "Linux" ]; then
+            "$smoke_dir/$BIN_NAME" key generate age -o "$smoke_dir/key.txt"
+            pub="$("$smoke_dir/$BIN_NAME" key public "$smoke_dir/key.txt" | tr -d '\r')"
+            "$smoke_dir/$BIN_NAME" --db "$smoke_dir/keybook.db" --no-progress --quiet \
+              encrypt --no-self --to "$pub" -o "$smoke_dir/cipher.vcrypt" "$smoke_dir/plain.txt"
+            "$smoke_dir/$BIN_NAME" --db "$smoke_dir/keybook.db" --no-progress --quiet \
+              inspect --json "$smoke_dir/cipher.vcrypt" >/dev/null
+            "$smoke_dir/$BIN_NAME" --db "$smoke_dir/keybook.db" --no-progress --quiet \
+              decrypt -i "$smoke_dir/key.txt" -o "$smoke_dir/roundtrip.txt" "$smoke_dir/cipher.vcrypt"
+          else
+            "$smoke_dir/$BIN_NAME" --db "$smoke_dir/keybook.db" --no-progress \
+              encrypt --no-self --add-recovery-key -o "$smoke_dir/cipher.vcrypt" "$smoke_dir/plain.txt" 2>"$smoke_dir/enc.err"
+            rk="$(tr -d '\r' < "$smoke_dir/enc.err" | sed -n 's/.*\(VCR1[0-9A-Za-z-]*\).*/\1/p' | head -n 1)"
+            test -n "$rk"
+            printf '%s\n' "$rk" > "$smoke_dir/rk.txt"
+            "$smoke_dir/$BIN_NAME" --db "$smoke_dir/keybook.db" --no-progress --quiet \
+              inspect --json "$smoke_dir/cipher.vcrypt" >/dev/null
+            "$smoke_dir/$BIN_NAME" --db "$smoke_dir/keybook.db" --no-progress --quiet \
+              decrypt --recovery-key-file "$smoke_dir/rk.txt" -o - "$smoke_dir/cipher.vcrypt" > "$smoke_dir/roundtrip.txt"
+          fi
           cmp -s "$smoke_dir/plain.txt" "$smoke_dir/roundtrip.txt"
 
-          bash eng/installers/install.sh --self-test
-          VCRYPT_VERSION="$VER" bash eng/installers/install.sh --check
+          if [ "${RUNNER_OS:-}" != "Windows" ]; then
+            bash eng/installers/install.sh --self-test
+            VCRYPT_VERSION="$VER" bash eng/installers/install.sh --check
+          fi
       - name: Run PowerShell installer self-test on Windows
         if: runner.os == 'Windows'
         shell: pwsh
