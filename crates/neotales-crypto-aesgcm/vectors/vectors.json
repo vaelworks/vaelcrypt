@@ -1,0 +1,133 @@
+{
+  "schema_version": 1,
+  "format": "neotales-aesgcm-v1",
+  "producer": "node:crypto (matching Neotales.Crypto.AesGcmEncryptionProvider & jsr/crypto/dotnet_envelope.ts)",
+  "valid": [
+    {
+      "name": "dotnet_compat_empty_plaintext",
+      "profile": "dotnet_compat",
+      "password_utf8": "synthetic-test-password",
+      "salt_hex": "102132435465768798a9bacbdcedfe0f2031425364758697a8b9cadbecfd0e1f",
+      "nonce_hex": "a0b1c2d3e4f5061728394a5b",
+      "plaintext_hex": "",
+      "version": 1,
+      "salt_size": 32,
+      "key_size": 32,
+      "kdf_hash_id": 4,
+      "nonce_size": 12,
+      "tag_size": 16,
+      "iterations": 60000,
+      "envelope_hex": "01002000200004000c00100060ea0000102132435465768798a9bacbdcedfe0f2031425364758697a8b9cadbecfd0e1fa0b1c2d3e4f5061728394a5b9c8941e369c49d7b4d11ae86649bb51d"
+    },
+    {
+      "name": "dotnet_compat_non_empty_ascii",
+      "profile": "dotnet_compat",
+      "password_utf8": "synthetic-test-password",
+      "salt_hex": "2233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f2031",
+      "nonce_hex": "b1c2d3e4f5061728394a5b6c",
+      "plaintext_hex": "48656c6c6f202e4e45542c204a532c20527573742c20616e64204f64696e21",
+      "version": 1,
+      "salt_size": 32,
+      "key_size": 32,
+      "kdf_hash_id": 4,
+      "nonce_size": 12,
+      "tag_size": 16,
+      "iterations": 60000,
+      "envelope_hex": "01002000200004000c00100060ea00002233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f2031b1c2d3e4f5061728394a5b6c9d6d820dd30bb067d73344ad423ee599d35778ccfe3e9aa5f849ad28548a8858ef8a0b5086b57920aaa73f442dcef9"
+    },
+    {
+      "name": "aes128_sha384_binary_payload",
+      "profile": "custom_aes128_sha384",
+      "password_utf8": "p@ss-αβγ-128",
+      "salt_hex": "33445566778899aabbccddeeff102132",
+      "nonce_hex": "c2d3e4f5061728394a5b6c7d",
+      "plaintext_hex": "0001027f80feff00112233445566778899aabbccddeeff",
+      "version": 1,
+      "salt_size": 16,
+      "key_size": 16,
+      "kdf_hash_id": 5,
+      "nonce_size": 12,
+      "tag_size": 16,
+      "iterations": 60000,
+      "envelope_hex": "01001000100005000c00100060ea000033445566778899aabbccddeeff102132c2d3e4f5061728394a5b6c7d3056b4884b68d4e08136c28ca5bc642aa333cf117513f8c986cc4966e07629b4787f71720e8bf7"
+    },
+    {
+      "name": "aes256_sha512_short_salt_8",
+      "profile": "custom_aes256_sha512",
+      "password_utf8": "another-synthetic-passphrase",
+      "salt_hex": "445566778899aabb",
+      "nonce_hex": "d3e4f5061728394a5b6c7d8e",
+      "plaintext_hex": "5a6b7c8d9eafc0d1e2f30415263748596a7b8c9daebfd0e1f2031425364758697a8b9cadbecfe0f102132435465768798a9bacbdcedff00112233445566778899a",
+      "version": 1,
+      "salt_size": 8,
+      "key_size": 32,
+      "kdf_hash_id": 6,
+      "nonce_size": 12,
+      "tag_size": 16,
+      "iterations": 60000,
+      "envelope_hex": "01000800200006000c00100060ea0000445566778899aabbd3e4f5061728394a5b6c7d8ebaa23012e7facf4005fd62b7c2954cbefbbaef5ba6dd8e2f26cfd429eceba57e6e091efffbe5c87686b12cd8449bd8d24d1f0c2532cdbc6c3c80d6fd84e05038f20ecb0996c4a20ca826de222e81350f8f"
+    }
+  ],
+  "invalid": [
+    {
+      "name": "truncated_header",
+      "password_utf8": "synthetic-test-password",
+      "envelope_hex": "01002000200004000c00100060ea00",
+      "expected_error_code": "CRYPTO_GCM_E_INVALID_HEADER"
+    },
+    {
+      "name": "truncated_before_tag_end",
+      "password_utf8": "synthetic-test-password",
+      "envelope_hex": "01002000200004000c00100060ea00002233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f2031b1c2d3e4f5061728394a5b6c9d6d820dd30bb067d73344ad423ee5",
+      "expected_error_code": "CRYPTO_GCM_E_INVALID_HEADER"
+    },
+    {
+      "name": "tampered_tag_byte",
+      "password_utf8": "synthetic-test-password",
+      "envelope_hex": "01002000200004000c00100060ea00002233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f2031b1c2d3e4f5061728394a5b6c9c6d820dd30bb067d73344ad423ee599d35778ccfe3e9aa5f849ad28548a8858ef8a0b5086b57920aaa73f442dcef9",
+      "expected_error_code": "CRYPTO_GCM_E_AUTH_FAILED"
+    },
+    {
+      "name": "tampered_ciphertext_byte",
+      "password_utf8": "synthetic-test-password",
+      "envelope_hex": "01002000200004000c00100060ea00002233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f2031b1c2d3e4f5061728394a5b6c9d6d820dd30bb067d73344ad423ee599d35778ccfe3e9aa5f849ad28548a8858ef8a0b5086b57920aaa73f442dce79",
+      "expected_error_code": "CRYPTO_GCM_E_AUTH_FAILED"
+    },
+    {
+      "name": "wrong_password",
+      "password_utf8": "wrong-synthetic-password",
+      "envelope_hex": "01002000200004000c00100060ea00002233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f2031b1c2d3e4f5061728394a5b6c9d6d820dd30bb067d73344ad423ee599d35778ccfe3e9aa5f849ad28548a8858ef8a0b5086b57920aaa73f442dcef9",
+      "expected_error_code": "CRYPTO_GCM_E_AUTH_FAILED"
+    },
+    {
+      "name": "unsupported_version_2",
+      "password_utf8": "synthetic-test-password",
+      "envelope_hex": "02002000200004000c00100060ea00002233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f2031b1c2d3e4f5061728394a5b6c9d6d820dd30bb067d73344ad423ee599d35778ccfe3e9aa5f849ad28548a8858ef8a0b5086b57920aaa73f442dcef9",
+      "expected_error_code": "CRYPTO_GCM_E_UNSUPPORTED_PROFILE"
+    },
+    {
+      "name": "legacy_md5_hash_id_1",
+      "password_utf8": "synthetic-test-password",
+      "envelope_hex": "01002000200001000c00100060ea00002233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f2031b1c2d3e4f5061728394a5b6c9d6d820dd30bb067d73344ad423ee599d35778ccfe3e9aa5f849ad28548a8858ef8a0b5086b57920aaa73f442dcef9",
+      "expected_error_code": "CRYPTO_GCM_E_UNSUPPORTED_PROFILE"
+    },
+    {
+      "name": "legacy_sha1_hash_id_2",
+      "password_utf8": "synthetic-test-password",
+      "envelope_hex": "01002000200002000c00100060ea00002233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f2031b1c2d3e4f5061728394a5b6c9d6d820dd30bb067d73344ad423ee599d35778ccfe3e9aa5f849ad28548a8858ef8a0b5086b57920aaa73f442dcef9",
+      "expected_error_code": "CRYPTO_GCM_E_UNSUPPORTED_PROFILE"
+    },
+    {
+      "name": "excessive_iterations_over_limit",
+      "password_utf8": "synthetic-test-password",
+      "envelope_hex": "01002000200004000c00100041420f002233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f2031b1c2d3e4f5061728394a5b6c9d6d820dd30bb067d73344ad423ee599d35778ccfe3e9aa5f849ad28548a8858ef8a0b5086b57920aaa73f442dcef9",
+      "expected_error_code": "CRYPTO_GCM_E_LIMIT_EXCEEDED"
+    },
+    {
+      "name": "salt_too_small_4",
+      "password_utf8": "synthetic-test-password",
+      "envelope_hex": "01000400200004000c00100060ea00002233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f2031b1c2d3e4f5061728394a5b6c9d6d820dd30bb067d73344ad423ee599d35778ccfe3e9aa5f849ad28548a8858ef8a0b5086b57920aaa73f442dcef9",
+      "expected_error_code": "CRYPTO_GCM_E_LIMIT_EXCEEDED"
+    }
+  ]
+}

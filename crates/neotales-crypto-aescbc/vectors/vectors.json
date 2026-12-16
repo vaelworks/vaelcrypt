@@ -1,0 +1,203 @@
+{
+  "schema_version": 1,
+  "format": "neotales-aescbc-hmac-v1",
+  "producer": "node:crypto (matching Neotales.Crypto.AesCbcEncryptionProvider & jsr/crypto/dotnet_envelope.ts)",
+  "valid": [
+    {
+      "name": "dotnet_compat_empty_plaintext_empty_metadata",
+      "profile": "dotnet_compat",
+      "password_utf8": "synthetic-test-password",
+      "salt_hex": "1122334455667788",
+      "iv_hex": "90a1b2c3d4e5f60718293a4b5c6d7e8f",
+      "metadata_hex": "",
+      "plaintext_hex": "",
+      "version": 1,
+      "salt_size": 8,
+      "key_size": 32,
+      "kdf_hash_id": 4,
+      "hmac_hash_id": 4,
+      "iterations": 60000,
+      "envelope_hex": "0100080020000400040060ea000000000000112233445566778890a1b2c3d4e5f60718293a4b5c6d7e8f364196c447fcd34cfafb4caea0d71206ad669ff30da546dc0863cc909d7a653ad7d5d71d2eb8c111bcc63f314f6c31a5"
+    },
+    {
+      "name": "dotnet_compat_1b_binary_metadata",
+      "profile": "dotnet_compat",
+      "password_utf8": "synthetic-test-password",
+      "salt_hex": "1223344556677889",
+      "iv_hex": "91a2b3c4d5e6f708192a3b4c5d6e7f90",
+      "metadata_hex": "00017f80ff",
+      "plaintext_hex": "41",
+      "version": 1,
+      "salt_size": 8,
+      "key_size": 32,
+      "kdf_hash_id": 4,
+      "hmac_hash_id": 4,
+      "iterations": 60000,
+      "envelope_hex": "0100080020000400040060ea000005000000122334455667788991a2b3c4d5e6f708192a3b4c5d6e7f9000017f80ff06663434674de4c3a41522cf391ff3c44a72e16bf5d31c55d89ff7d98c4e55f0afc5640b4da9a9d191f402a9446257e1"
+    },
+    {
+      "name": "dotnet_compat_15b_boundary",
+      "profile": "dotnet_compat",
+      "password_utf8": "synthetic-test-password",
+      "salt_hex": "132435465768798a",
+      "iv_hex": "92a3b4c5d6e7f8091a2b3c4d5e6f8091",
+      "metadata_hex": "6d6574612d313562",
+      "plaintext_hex": "2031425364758697a8b9cadbecfd0e",
+      "version": 1,
+      "salt_size": 8,
+      "key_size": 32,
+      "kdf_hash_id": 4,
+      "hmac_hash_id": 4,
+      "iterations": 60000,
+      "envelope_hex": "0100080020000400040060ea000008000000132435465768798a92a3b4c5d6e7f8091a2b3c4d5e6f80916d6574612d313562749f93b90aa59ec1596add018aac0387c3c8c8b2437755558cd256aeb119b070219a7826dbd39276562519b9d2765daa"
+    },
+    {
+      "name": "dotnet_compat_16b_exact_block",
+      "profile": "dotnet_compat",
+      "password_utf8": "synthetic-test-password",
+      "salt_hex": "1425364758697a8b",
+      "iv_hex": "93a4b5c6d7e8f90a1b2c3d4e5f708192",
+      "metadata_hex": "00017f80ff",
+      "plaintext_hex": "30415263748596a7b8c9daebfc0d1e2f",
+      "version": 1,
+      "salt_size": 8,
+      "key_size": 32,
+      "kdf_hash_id": 4,
+      "hmac_hash_id": 4,
+      "iterations": 60000,
+      "envelope_hex": "0100080020000400040060ea0000050000001425364758697a8b93a4b5c6d7e8f90a1b2c3d4e5f70819200017f80ff1a48c99c38ea5d8f340a1d453a3387bbf8ae5252bfebeae4ccf552dba7ff8c673671b61dd91ca1bf1a7e26cac29b404fefef90c2272e54c30b55d7442716f008"
+    },
+    {
+      "name": "dotnet_compat_17b_boundary",
+      "profile": "dotnet_compat",
+      "password_utf8": "synthetic-test-password",
+      "salt_hex": "15263748596a7b8c",
+      "iv_hex": "94a5b6c7d8e9fa0b1c2d3e4f60718293",
+      "metadata_hex": "",
+      "plaintext_hex": "405162738495a6b7c8d9eafb0c1d2e3f50",
+      "version": 1,
+      "salt_size": 8,
+      "key_size": 32,
+      "kdf_hash_id": 4,
+      "hmac_hash_id": 4,
+      "iterations": 60000,
+      "envelope_hex": "0100080020000400040060ea00000000000015263748596a7b8c94a5b6c7d8e9fa0b1c2d3e4f607182933b78ecfc3ae10ea7a01938e7af2c60dc731d7c3a8db3fc8205b59ea99b7afb58dbfbfcaebb9c4645311e212cfb3d2b375fc3caaa30b383e552250add94fc5ddd"
+    },
+    {
+      "name": "dotnet_compat_32b_two_blocks",
+      "profile": "dotnet_compat",
+      "password_utf8": "synthetic-test-password",
+      "salt_hex": "162738495a6b7c8d",
+      "iv_hex": "95a6b7c8d9eafb0c1d2e3f5061728394",
+      "metadata_hex": "deadbeef",
+      "plaintext_hex": "5061728394a5b6c7d8e9fa0b1c2d3e4f60718293a4b5c6d7e8f90a1b2c3d4e5f",
+      "version": 1,
+      "salt_size": 8,
+      "key_size": 32,
+      "kdf_hash_id": 4,
+      "hmac_hash_id": 4,
+      "iterations": 60000,
+      "envelope_hex": "0100080020000400040060ea000004000000162738495a6b7c8d95a6b7c8d9eafb0c1d2e3f5061728394deadbeef279e44ee9351c292be5759f9ee8d216f67837da660f44b311cc90407c9769235a2dddb3808341b2d7ce2f291db1bae10a2a5d2969a4ed3b305fa5adc34244937ddd3f48ffe2bb3a9549d8b5505074d16"
+    },
+    {
+      "name": "aes128_sha384_kdf_sha512_hmac",
+      "profile": "custom_aes128_sha384_sha512",
+      "password_utf8": "cbc-αβγ-password",
+      "salt_hex": "1728394a5b6c7d8e9fb0c1d2e3f40516",
+      "iv_hex": "96a7b8c9daebfc0d1e2f405162738495",
+      "metadata_hex": "00017f80ff",
+      "plaintext_hex": "43726f73732d6c616e677561676520434243202b2045744d207061796c6f6164",
+      "version": 1,
+      "salt_size": 16,
+      "key_size": 16,
+      "kdf_hash_id": 5,
+      "hmac_hash_id": 6,
+      "iterations": 60000,
+      "envelope_hex": "0100100010000500060060ea0000050000001728394a5b6c7d8e9fb0c1d2e3f4051696a7b8c9daebfc0d1e2f40516273849500017f80ff68905b469f7c1a85cd4a0d7f9f9c4c728cf7aa935c483588b0b031c4500ff7e49e380078daf3b77fa22d14a5b732e7ab902347b07ee4e25981a9df9c7ec5e634b124eb7251e392175f4cd5eb885ac9587957230305ad452b78ba5eec5fbc0b1b01428786ff70b493ebe38484e4b5f14b"
+    },
+    {
+      "name": "aes256_sha512_kdf_sha384_hmac",
+      "profile": "custom_aes256_sha512_sha384",
+      "password_utf8": "synthetic-sha512-384",
+      "salt_hex": "18293a4b5c6d7e8fa0b1c2d3e4f5061728394a5b6c7d8e9fb0c1d2e3f4051627",
+      "iv_hex": "97a8b9cadbecfd0e1f30415263748596",
+      "metadata_hex": "00017f80ff",
+      "plaintext_hex": "778899aabbccddeeff102132435465768798a9bacbdcedfe0f2031425364758697a8b9cadbecfd0e1f30415263748596",
+      "version": 1,
+      "salt_size": 32,
+      "key_size": 32,
+      "kdf_hash_id": 6,
+      "hmac_hash_id": 5,
+      "iterations": 60000,
+      "envelope_hex": "0100200020000600050060ea00000500000018293a4b5c6d7e8fa0b1c2d3e4f5061728394a5b6c7d8e9fb0c1d2e3f405162797a8b9cadbecfd0e1f3041526374859600017f80ffff8cc8cf8b6f00158d39ead4382516b6a610d96964328511b608aafcec2338acb85ce404264a58eafac7588f41a0a7f316e2c2929400e2d32dd33bbe8299b98fa77f6b4d348009267dbdf2ce96244cea6931a1c41eaa2e76456f67efbb4f91bdf91b3197147707ba1731f30f15fabe2e"
+    }
+  ],
+  "invalid": [
+    {
+      "name": "truncated_header",
+      "password_utf8": "synthetic-test-password",
+      "envelope_hex": "0100080020000400040060ea0000050000",
+      "expected_error_code": "CRYPTO_CBC_E_INVALID_HEADER"
+    },
+    {
+      "name": "truncated_ciphertext_unaligned",
+      "password_utf8": "synthetic-test-password",
+      "envelope_hex": "0100080020000400040060ea000005000000122334455667788991a2b3c4d5e6f708192a3b4c5d6e7f9000017f80ff06663434674de4c3a41522cf391ff3c44a72e16bf5d31c55d89ff7d98c4e55f0afc5640b4da9a9d191f402a9446257",
+      "expected_error_code": "CRYPTO_CBC_E_INVALID_HEADER"
+    },
+    {
+      "name": "empty_ciphertext",
+      "password_utf8": "synthetic-test-password",
+      "envelope_hex": "0100080020000400040060ea000005000000122334455667788991a2b3c4d5e6f708192a3b4c5d6e7f9000017f80ff06663434674de4c3a41522cf391ff3c44a72e16bf5d31c55d89ff7d98c4e55f0",
+      "expected_error_code": "CRYPTO_CBC_E_INVALID_HEADER"
+    },
+    {
+      "name": "tampered_hmac_tag",
+      "password_utf8": "synthetic-test-password",
+      "envelope_hex": "0100080020000400040060ea000005000000122334455667788991a2b3c4d5e6f708192a3b4c5d6e7f9000017f80ff07663434674de4c3a41522cf391ff3c44a72e16bf5d31c55d89ff7d98c4e55f0afc5640b4da9a9d191f402a9446257e1",
+      "expected_error_code": "CRYPTO_CBC_E_AUTH_FAILED"
+    },
+    {
+      "name": "tampered_metadata_byte",
+      "password_utf8": "synthetic-test-password",
+      "envelope_hex": "0100080020000400040060ea000005000000122334455667788991a2b3c4d5e6f708192a3b4c5d6e7f9001017f80ff06663434674de4c3a41522cf391ff3c44a72e16bf5d31c55d89ff7d98c4e55f0afc5640b4da9a9d191f402a9446257e1",
+      "expected_error_code": "CRYPTO_CBC_E_AUTH_FAILED"
+    },
+    {
+      "name": "tampered_ciphertext_byte",
+      "password_utf8": "synthetic-test-password",
+      "envelope_hex": "0100080020000400040060ea000005000000122334455667788991a2b3c4d5e6f708192a3b4c5d6e7f9000017f80ff06663434674de4c3a41522cf391ff3c44a72e16bf5d31c55d89ff7d98c4e55f0afc5640b4da9a9d191f402a9446257e0",
+      "expected_error_code": "CRYPTO_CBC_E_AUTH_FAILED"
+    },
+    {
+      "name": "wrong_password",
+      "password_utf8": "wrong-synthetic-password",
+      "envelope_hex": "0100080020000400040060ea000005000000122334455667788991a2b3c4d5e6f708192a3b4c5d6e7f9000017f80ff06663434674de4c3a41522cf391ff3c44a72e16bf5d31c55d89ff7d98c4e55f0afc5640b4da9a9d191f402a9446257e1",
+      "expected_error_code": "CRYPTO_CBC_E_AUTH_FAILED"
+    },
+    {
+      "name": "excessive_iterations_over_limit",
+      "password_utf8": "synthetic-test-password",
+      "envelope_hex": "0100080020000400040041420f0005000000122334455667788991a2b3c4d5e6f708192a3b4c5d6e7f9000017f80ff06663434674de4c3a41522cf391ff3c44a72e16bf5d31c55d89ff7d98c4e55f0afc5640b4da9a9d191f402a9446257e1",
+      "expected_error_code": "CRYPTO_CBC_E_LIMIT_EXCEEDED"
+    },
+    {
+      "name": "excessive_metadata_size_over_1mib",
+      "password_utf8": "synthetic-test-password",
+      "envelope_hex": "0100080020000400040060ea000001001000122334455667788991a2b3c4d5e6f708192a3b4c5d6e7f9000017f80ff06663434674de4c3a41522cf391ff3c44a72e16bf5d31c55d89ff7d98c4e55f0afc5640b4da9a9d191f402a9446257e1",
+      "expected_error_code": "CRYPTO_CBC_E_LIMIT_EXCEEDED"
+    },
+    {
+      "name": "legacy_sha1_hmac_hash_id_2",
+      "password_utf8": "synthetic-test-password",
+      "envelope_hex": "0100080020000400020060ea000005000000122334455667788991a2b3c4d5e6f708192a3b4c5d6e7f9000017f80ff06663434674de4c3a41522cf391ff3c44a72e16bf5d31c55d89ff7d98c4e55f0afc5640b4da9a9d191f402a9446257e1",
+      "expected_error_code": "CRYPTO_CBC_E_UNSUPPORTED_PROFILE"
+    },
+    {
+      "name": "valid_hmac_invalid_pkcs7_padding",
+      "password_utf8": "bad-padding-test",
+      "envelope_hex": "0100080020000400040060ea0000000000005566778899aabbccaabbccddeeff102132435465768798a97c2e7242771c70065a945fa936f438605574a71549a945774d21cf9f18ff3f679854c21fe241b85011d20fef49bbfea3",
+      "expected_error_code": "CRYPTO_CBC_E_AUTH_FAILED"
+    }
+  ]
+}
