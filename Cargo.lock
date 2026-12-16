@@ -2094,20 +2094,25 @@ name = "vaelcrypt"
 version = "0.0.0-alpha.0"
 dependencies = [
  "neotales-crypto-file",
+ "sha2",
+ "tempfile",
  "vaelcrypt-archive",
  "vaelcrypt-keybook",
- "zeroize",
 ]
 
 [[package]]
 name = "vaelcrypt-archive"
 version = "0.0.0-alpha.0"
 dependencies = [
+ "base64",
+ "getrandom 0.4.4",
  "libc",
  "neotales-crypto-file",
  "rustix",
+ "sha2",
  "tar",
  "tempfile",
+ "unicode-normalization",
  "walkdir",
  "windows-sys 0.61.2",
  "zeroize",
