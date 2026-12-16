@@ -1,17 +1,12 @@
 # vaelcrypt-keybook
 
-Persistent `SQLite` recipient keybook, TOFU forge key pinning, recipient lists,
-sender configuration, terminal appearance validation, and read-only shell completion
-for Vaelcrypt (`0.0.0-alpha.0`).
+Persistent `SQLite` recipient keybook, TOFU forge key pinning, nested `@list` recipient groups, sender configuration, zero-cyan terminal appearance validation, and read-only shell completion for Vaelcrypt (`0.0.0-alpha.0`).
 
-- `#![forbid(unsafe_code)]` across the entire crate.
+- `#![forbid(unsafe_code)]` across the entire crate; zero stdout/stderr writes and zero library logging.
 - Zero leaked third-party types (`rusqlite`, `ureq`) in public signatures.
-- `SQLite` extension loading disabled at compile time via `LIBSQLITE3_FLAGS` and
-  `PRAGMA trusted_schema = OFF` at runtime.
-- Synchronous `ureq 3.6` (`rustls`, `max_redirects(0)`, `<= 1 MiB` response cap,
-  HTTPS-only) behind default feature `forge-http`.
-- Dedicated `completion_candidates_readonly` query API with `O_NOFOLLOW`, `0o077`
-  permission enforcement, `25 ms` busy timeout, and shell-metacharacter filtering.
+- `SQLite` extension loading disabled at compile time via `LIBSQLITE3_FLAGS` and `PRAGMA trusted_schema = OFF` at runtime.
+- Synchronous `ureq 3.6` (`rustls`, `max_redirects(0)`, `<= 1 MiB` response cap, HTTPS-only) behind default feature `forge-http` for `github:`, `gitlab:`, `codeberg:`, and `srht:` accounts (`MAX_RECIPIENTS = 128`).
+- Dedicated `completion_candidates_readonly` query API with `O_NOFOLLOW`, `0o077` permission enforcement, `25 ms` busy timeout, `PRAGMA query_only = ON`, shell-metacharacter filtering, and `200`-entry cap.
 
 ## Example
 

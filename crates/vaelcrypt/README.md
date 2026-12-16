@@ -1,12 +1,13 @@
 # vaelcrypt
 
-High-level Rust library facade over `neotales-crypto-file`, `vaelcrypt-keybook`, and `vaelcrypt-archive` (`#![forbid(unsafe_code)]`).
+High-level Rust library facade over [`neotales-crypto-file`](../neotales-crypto-file/README.md), [`vaelcrypt-keybook`](../vaelcrypt-keybook/README.md), and [`vaelcrypt-archive`](../vaelcrypt-archive/README.md) (`#![forbid(unsafe_code)]`, `0.0.0-alpha.0`).
 
 ## Features
 
-- **Unified `.vcrypt` v1 & `.age` file orchestration:** `encrypt_file`, `decrypt_file`, `export_file_to_age`, and `inspect_file` with automatic regular-file sizing and atomic no-replace staging (`write_new_ciphertext_file` / `write_new_file`).
-- **Declarative recipient resolution:** `RecipientTargetSpec` resolves `--to` keys/contacts, `--list`/`--group` lists, and `SenderSettings` self-inclusion into deduplicated `ResolvedTargets` with `PqcAssessment` and attribution metadata.
-- **Archives & `WinZip` export:** `create_archive`, `extract_archive`, and `create_encrypted_zip`.
+- **Unified `.vcrypt` v1 & `.age` file orchestration:** `encrypt_file`, `decrypt_file`, `export_file_to_age`, and `inspect_file` with automatic regular-file sizing, cooperative `CancelFlag`, synchronous `ProgressEvent` callbacks, and atomic no-replace staging (`write_new_ciphertext_file` / `write_new_file`).
+- **Declarative recipient resolution:** `RecipientTargetSpec` resolves `--to` keys/contacts, `--list`/`--group` lists, and `SenderSettings` self-inclusion into deduplicated `ResolvedTargets` with `PqcAssessment` and attribution chains.
+- **Archives & `WinZip` export:** `create_archive`, `extract_archive`, and `create_encrypted_zip` (macOS/Windows extraction and ZIP export gated behind `experimental-archive-output`; private/library output gated behind `experimental-private-output` / `experimental-library-output`).
+- **FFI-ready boundary:** Zero library logging, zero terminal I/O, zero third-party crypto/`SQLite`/`HTTP` types leaked in public signatures, and stable numeric/string `ErrorCode`s.
 
 ## Example
 
