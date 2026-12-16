@@ -355,7 +355,7 @@ fn require_empty_acl(fd: &impl AsRawFd) -> Result<()> {
         }
         *libc::__error() = 0;
         let mut entry = std::ptr::null_mut();
-        let empty = acl_get_entry(acl, ACL_FIRST_ENTRY, &mut entry) == -1
+        let empty = acl_get_entry(acl, ACL_FIRST_ENTRY, &raw mut entry) == -1
             && *libc::__error() == libc::EINVAL;
         acl_free(acl);
         if empty { Ok(()) } else { Err(Error::Terminal) }
@@ -498,7 +498,7 @@ impl PromptSignals {
             {
                 if SIGNALS
                     .iter()
-                    .any(|sig| libc::sigismember(&previous, *sig) == 1)
+                    .any(|sig| libc::sigismember(&raw const previous, *sig) == 1)
                 {
                     libc::pthread_sigmask(
                         libc::SIG_SETMASK,

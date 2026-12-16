@@ -9,6 +9,7 @@ use vaelcrypt_keybook::{
 };
 
 fn keybook_fixture() -> (tempfile::TempDir, std::path::PathBuf) {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
     {

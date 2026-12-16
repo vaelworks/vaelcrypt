@@ -96,7 +96,7 @@ fn console(name: &str) -> Result<OwnedHandle> {
 fn check_attached() -> Result<()> {
     let mut process = 0;
     // SAFETY: one writable slot; zero means this process has no usable console.
-    if unsafe { GetConsoleProcessList(&mut process, 1) } == 0 {
+    if unsafe { GetConsoleProcessList(&raw mut process, 1) } == 0 {
         return Err(Error::Terminal);
     }
     Ok(())
@@ -106,7 +106,7 @@ fn check_attached() -> Result<()> {
 fn console_mode(handle: HANDLE) -> Result<u32> {
     let mut mode = 0;
     // SAFETY: mode is writable and handle is live for the call.
-    if unsafe { GetConsoleMode(handle, &mut mode) } == 0 {
+    if unsafe { GetConsoleMode(handle, &raw mut mode) } == 0 {
         return Err(Error::Terminal);
     }
     Ok(mode)
@@ -312,7 +312,11 @@ impl ReadNowait {
         let mut module = null_mut();
         // SAFETY: kernel is NUL-terminated and module is writable; pins system DLL.
         if unsafe {
-            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, kernel.as_ptr(), &mut module)
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_PIN,
+                kernel.as_ptr(),
+                &raw mut module,
+            )
         } == 0
         {
             return Err(Error::Terminal);
@@ -334,9 +338,9 @@ impl ReadNowait {
         if unsafe {
             (self.0)(
                 input.as_raw_handle(),
-                &mut event.0,
+                &raw mut event.0,
                 1,
-                &mut count,
+                &raw mut count,
                 CONSOLE_READ_NOWAIT,
             )
         } == 0
@@ -361,7 +365,7 @@ fn write_console(output: &OwnedHandle, label: &str) -> Result<()> {
             output.as_raw_handle(),
             units.as_ptr(),
             units.len() as u32,
-            &mut count,
+            &raw mut count,
             null(),
         )
     } == 0

@@ -4,6 +4,7 @@
 use std::fs;
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use neotales_crypto_file::{
     ContainerFormat, DecryptOptions, EncryptOptions, Identity, KeyGenKind, SealTarget,
@@ -15,6 +16,14 @@ use super::error::ArchiveError;
 use super::extract::{self, ExtractOptions, ExtractSummary};
 use super::{ArchiveOptions, create_archive, extract_archive};
 use crate::{ErrorCode, Publication};
+
+static EXTRACT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_extract_test() -> MutexGuard<'static, ()> {
+    EXTRACT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
 
 fn tempdir() -> std::io::Result<TempDir> {
     use std::os::unix::fs::PermissionsExt;
@@ -597,6 +606,7 @@ fn large_file_body_streams_through_staging() {
 #[cfg(unix)]
 #[test]
 fn authentication_failure_publishes_nothing() {
+    let _guard = lock_extract_test();
     let temp = tempdir().unwrap();
     let source = temp.path().join("tree");
     write_tree(&source);
@@ -859,6 +869,7 @@ fn public_archive_requires_late_authentication_and_refuses_last_moment_clobber()
         }
     }
 
+    let _guard = lock_extract_test();
     let temp = tempdir().unwrap();
     let source = temp.path().join("payload");
     let mut seed = 0x1234_abcd_u32;
@@ -977,6 +988,7 @@ fn public_archive_requires_late_authentication_and_refuses_last_moment_clobber()
 fn flat_mode_packs_regular_files_and_rejects_directories_symlinks_and_duplicates() {
     use std::os::unix::fs::symlink;
 
+    let _guard = lock_extract_test();
     let temp = tempdir().unwrap();
     let dir_a = temp.path().join("a");
     let dir_b = temp.path().join("b");
@@ -1078,6 +1090,7 @@ fn flat_mode_packs_regular_files_and_rejects_directories_symlinks_and_duplicates
 
 #[test]
 fn extract_archive_rejects_armored_age_raw_tar_zstd_and_zip() {
+    let _guard = lock_extract_test();
     let temp = tempdir().unwrap();
     let (recipient, identity) = gen_pq_pair();
     let src = temp.path().join("item.txt");
@@ -1145,6 +1158,7 @@ fn extract_archive_rejects_armored_age_raw_tar_zstd_and_zip() {
 fn streams_native_archive_larger_than_four_gib() {
     use std::io::{Seek, SeekFrom};
 
+    let _guard = lock_extract_test();
     let temp = tempdir().unwrap();
     let source = temp.path().join("large");
     let size = 4 * 1024 * 1024 * 1024 + 513;
