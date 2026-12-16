@@ -94,7 +94,12 @@ fn all_shells_generate_cleanly_and_powershell_avoids_invoke_expression() {
             assert!(script.contains("__vcrypt_pos_ge 3"));
             assert!(!script.contains("complete -c vcrypt -s f -l format"));
         }
-        if shell == "bash" && Command::new("bash").arg("--version").output().is_ok() {
+        if shell == "bash"
+            && Command::new("bash")
+                .arg("--version")
+                .output()
+                .is_ok_and(|out| out.status.success())
+        {
             let mut child = Command::new("bash")
                 .arg("-n")
                 .stdin(Stdio::piped())
