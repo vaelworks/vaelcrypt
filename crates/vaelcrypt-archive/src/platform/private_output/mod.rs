@@ -1,6 +1,6 @@
 //! Private staging and atomic no-replace file publication.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 use std::{fs::File, io, path::Path};
 
@@ -9,7 +9,14 @@ use crate::{
     error::{Error, ErrorCode, Result},
 };
 
-#[cfg(target_os = "macos")]
+#[cfg(all(
+    target_os = "macos",
+    any(
+        feature = "experimental-private-output",
+        feature = "experimental-archive-output",
+        feature = "experimental-library-output"
+    )
+))]
 mod macos;
 #[cfg(any(
     target_os = "linux",

@@ -1,5 +1,7 @@
 //! Archive (`--flat` and tree), extract, and `zip create` CLI integration tests.
 
+#![cfg(target_os = "linux")]
+
 use std::{
     fs,
     path::{Path, PathBuf},

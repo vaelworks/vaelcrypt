@@ -1,7 +1,7 @@
 //! Reserved private directory transactions. The common layer never resolves
 //! a stage path relative to the process cwd and only cleans up tracked objects.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 #[cfg(any(target_os = "linux", feature = "experimental-archive-output"))]
 use std::collections::HashMap;
