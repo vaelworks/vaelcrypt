@@ -18,7 +18,10 @@ experimental-archive-output = ["vaelcrypt-archive/experimental-archive-output"]
 neotales-crypto-file.workspace = true
 vaelcrypt-keybook.workspace = true
 vaelcrypt-archive.workspace = true
-zeroize.workspace = true
+
+[dev-dependencies]
+sha2.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true
