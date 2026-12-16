@@ -5,8 +5,7 @@ on:
   pull_request:
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 env:
   CARGO_TERM_COLOR: never
@@ -15,7 +14,9 @@ jobs:
   default:
     name: Default (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    permissions:
+      contents: read
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -38,11 +39,11 @@ jobs:
           apt_options=(-o "Dir::Etc::sourcelist=$sources" -o Dir::Etc::sourceparts=-)
           sudo apt-get "${apt_options[@]}" -o APT::Update::Error-Mode=any update
           sudo apt-get "${apt_options[@]}" install --yes --no-install-recommends \
-            age zstd 7zip libfontconfig1-dev libxkbcommon-dev libwayland-dev
-          for tool in age age-keygen ssh-keygen tar zstd 7z setsid cc; do
+            age zstd
+          for tool in age age-keygen ssh-keygen tar zstd setsid cc; do
             command -v "$tool"
           done
-          dpkg-query -W age zstd 7zip libfontconfig1-dev libxkbcommon-dev libwayland-dev openssh-client tar util-linux
+          dpkg-query -W age zstd openssh-client tar util-linux
           test "$(id -u)" -ne 0
           test_tmp="$(mktemp -d "$HOME/.vaelcrypt-ci-tmp.XXXXXXXX")"
           printf 'TMPDIR=%s\n' "$test_tmp" >> "$GITHUB_ENV"
@@ -66,7 +67,7 @@ jobs:
         run: python3 eng/scripts/native-acceptance-test.py
       - name: Lint default workspace
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - name: Build CLI and desktop (default features)
+      - name: Build workspace (default features)
         run: cargo build --locked --workspace
       - name: Test default workspace
         run: cargo test --locked --workspace
@@ -75,8 +76,26 @@ jobs:
         shell: bash
         run: |
           llvm-readobj --version
-          bash eng/scripts/windows-subsystems.sh target/debug/vaelcrypt-ui.exe target/debug/vcrypt.exe
+          bash eng/scripts/windows-subsystems.sh target/debug/vcrypt.exe
       - name: Report coverage boundary
         shell: bash
         run: |
-          echo 'Default build and test only. Native acceptance, rendered smoke and manual release gates are separate.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Default build and test only. Native acceptance and manual release gates are separate.' >> "$GITHUB_STEP_SUMMARY"
+
+  security:
+    name: Security (cargo-deny & cargo-audit)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-deny@0.22.3,cargo-audit@0.22.2
+      - name: Check dependencies (advisories, licenses, bans, sources)
+        run: cargo deny --locked check
+      - name: Audit Cargo.lock
+        run: cargo audit -f Cargo.lock -D warnings

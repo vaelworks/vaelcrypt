@@ -1,0 +1,49 @@
+[package]
+name = "vaelcrypt-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+description = "Vaelcrypt command-line interface (vcrypt)"
+
+[[bin]]
+name = "vcrypt"
+path = "src/main.rs"
+
+[features]
+experimental-private-output = ["vaelcrypt/experimental-private-output"]
+experimental-archive-output = ["vaelcrypt/experimental-archive-output"]
+experimental-native-terminal-prompts = []
+
+[dependencies]
+vaelcrypt.workspace = true
+clap.workspace = true
+indicatif.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+rustix = { workspace = true, features = ["fs", "process", "termios"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+] }
+
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = "warn"
+pedantic = "warn"

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# != 2 ]]; then
-    echo "Usage: bash $0 <vaelcrypt-ui.exe> <vcrypt.exe>" >&2
+if [[ $# != 1 ]]; then
+    echo "Usage: bash $0 <vcrypt.exe>" >&2
     exit 2
 fi
 
@@ -16,5 +16,4 @@ check_subsystem() {
     printf '%s: %s\n' "$binary" "$actual"
 }
 
-check_subsystem "$1" 'IMAGE_SUBSYSTEM_WINDOWS_GUI (0x2)'
-check_subsystem "$2" 'IMAGE_SUBSYSTEM_WINDOWS_CUI (0x3)'
+check_subsystem "$1" 'IMAGE_SUBSYSTEM_WINDOWS_CUI (0x3)'

@@ -1,0 +1,19 @@
+[package]
+name = "vaelcrypt-fuzz"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+neotales-crypto-aesgcm = { path = "../crates/neotales-crypto-aesgcm" }
+neotales-crypto-aescbc = { path = "../crates/neotales-crypto-aescbc" }
+neotales-crypto-file = { path = "../crates/neotales-crypto-file" }
+vaelcrypt-archive = { path = "../crates/vaelcrypt-archive" }
+
+[workspace]
+members = ["."]
+resolver = "3"

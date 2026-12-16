@@ -1,0 +1,40 @@
+[package]
+name = "neotales-crypto-file"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+description = "Low-level age v1, .vcrypt container, AEAD, HPKE, and key-derivation primitives"
+
+[features]
+default = ["parallel"]
+parallel = ["dep:rayon"]
+fips = ["dep:aws-lc-rs"]
+
+[dependencies]
+neotales-age.workspace = true
+neotales-x509.workspace = true
+aes-gcm.workspace = true
+chacha20poly1305.workspace = true
+argon2.workspace = true
+pbkdf2.workspace = true
+scrypt.workspace = true
+hkdf.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+hpke.workspace = true
+ed25519-dalek.workspace = true
+base64.workspace = true
+bech32.workspace = true
+subtle.workspace = true
+zeroize.workspace = true
+getrandom.workspace = true
+time.workspace = true
+rayon = { workspace = true, optional = true }
+aws-lc-rs = { workspace = true, optional = true }
+
+[lints]
+workspace = true
