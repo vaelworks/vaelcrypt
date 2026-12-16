@@ -82,7 +82,15 @@ fn terminal_theme_validates_wcag_contrast_and_zero_cyan() {
     let custom = TerminalTheme::custom("#DCA0EE", Some("#140C18")).unwrap();
     assert_eq!(custom.encode(), "custom #dca0ee #140c18");
     assert_eq!(TerminalTheme::parse(&custom.encode()).unwrap(), custom);
-    assert!(custom.to_json().unwrap().contains("custom"));
+    let json = custom.to_json().unwrap();
+    assert!(json.contains("\"mode\":\"custom\""));
+    assert!(json.contains("\"#dca0ee\""));
+    assert!(json.contains("\"#140c18\""));
+    assert!(!json.contains("[220"));
+    assert_eq!(
+        serde_json::from_str::<TerminalTheme>(&json).unwrap(),
+        custom
+    );
 
     for preset in [
         TerminalTheme::Plain,

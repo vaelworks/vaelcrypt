@@ -370,6 +370,10 @@ mod tests {
 
     use super::*;
 
+    // Unit test (case 1 & 2: exercises internal `fetch_body_with_agent` with an `https_only(false)`
+    // `ureq::Agent` against a localhost `TcpListener`; public `fetch_keys` hardcodes live HTTPS
+    // forge endpoints and encapsulates `ureq::Agent` so localhost HTTP timeout testing cannot be
+    // reached via the public API).
     #[test]
     fn body_drips_do_not_reset_global_timeout() {
         let server = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -412,6 +416,8 @@ mod tests {
         ));
     }
 
+    // Unit test (case 1 & 2: exercises internal `fetch_body_with_agent` with an `https_only(false)`
+    // `ureq::Agent` against a localhost `TcpListener` to verify redirect and Content-Length rejection).
     #[test]
     fn redirects_and_oversized_responses_are_rejected() {
         let server = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();

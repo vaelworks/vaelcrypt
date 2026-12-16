@@ -20,7 +20,8 @@ use neotales_crypto_file::{
     PassphraseKdf, Pbkdf2Params, PqcAssessment, PqcEnforcement, PqcPolicy, ProgressEvent,
     PublicMetadata, Recipient, RecipientKind, RecoveryKey, ScryptParams, SealTarget, SecretBytes,
     SlotCredential, SlotKind, SlotTarget, SlotUnwrapContext, SlotWrapContext, UnlockCredential,
-    export_to_age_stream, generate_key, inspect_stream, open_stream, seal_stream,
+    export_to_age_stream, extract_unverified_ssh_public_key, generate_key, inspect_stream,
+    open_stream, seal_stream,
 };
 
 struct MockFido2Device {
@@ -762,4 +763,288 @@ fn age_compat_and_streaming_export_to_age_roundtrip() {
     )
     .unwrap();
     assert_eq!(age_pass_decrypted, b"age passphrase data");
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn remediation_pqc_mixed_unknown_age_kdf_recovery_salt_and_pending_err() {
+    struct UnknownTestSlot([u8; 32]);
+    impl SlotTarget for UnknownTestSlot {
+        fn slot_kind(&self) -> SlotKind {
+            SlotKind::Unknown(0x7788)
+        }
+        fn is_post_quantum(&self) -> bool {
+            true
+        }
+        fn wrap_dek(
+            &self,
+            ctx: &SlotWrapContext<'_>,
+            dek: &KeyBytes,
+        ) -> neotales_crypto_file::Result<Vec<u8>> {
+            Ok(ctx
+                .wrap_with_kek(&KeyBytes::new(self.0), self.slot_kind(), dek)?
+                .to_vec())
+        }
+    }
+    impl SlotCredential for UnknownTestSlot {
+        fn matches_slot(&self, kind: SlotKind) -> bool {
+            kind == SlotKind::Unknown(0x7788)
+        }
+        fn unwrap_dek(
+            &self,
+            ctx: &SlotUnwrapContext<'_>,
+            slot_body: &[u8],
+        ) -> neotales_crypto_file::Result<Option<KeyBytes>> {
+            ctx.unwrap_with_kek(&KeyBytes::new(self.0), slot_body)
+        }
+    }
+
+    let pq = generate_key(KeyGenKind::AgePq).unwrap();
+    let classic = generate_key(KeyGenKind::AgeClassic).unwrap();
+    let pq_id = Identity::parse_age(pq.private_pem_or_bech32.as_str().unwrap()).unwrap();
+    let rk = RecoveryKey::generate().unwrap();
+
+    // 1. Product-agnostic ClassicalWarning + Recipient Display + empty Identity::read InvalidInput.
+    assert_eq!(format!("{}", pq.public), pq.public.as_str());
+    assert_eq!(
+        Identity::read(Cursor::new(b""), None).unwrap_err().code(),
+        ErrorCode::InvalidInput
+    );
+
+    let mut mixed_ct = Vec::new();
+    let seal_rep = seal_stream(
+        Cursor::new(b"mixed-pqc-payload"),
+        &mut mixed_ct,
+        &[
+            SealTarget::Recipient(&pq.public),
+            SealTarget::Recipient(&classic.public),
+        ],
+        EncryptOptions::default(),
+    )
+    .unwrap();
+    let warn = seal_rep.classical_warning.expect("classical warning");
+    assert_eq!(warn.kinds(), &["age-x25519".to_owned()]);
+    assert!(!warn.message().contains("vcrypt"));
+    assert!(!warn.message().contains("--no-pq-warn"));
+    assert!(!warn.message().contains("--quiet"));
+    assert!(!warn.message().contains("VCRYPT_PQC_WARNINGS"));
+
+    // 2. Security HIGH-1: StrictAll rejects MixedClassical AND WarnClassical emits advisory for MixedClassical.
+    let err_mixed_strict = open_stream(
+        Cursor::new(&mixed_ct),
+        &mut Vec::new(),
+        &[UnlockCredential::Identity(&pq_id)],
+        DecryptOptions {
+            pqc: PqcPolicy::new(PqcEnforcement::StrictAll),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err_mixed_strict.code(), ErrorCode::PqcPolicyRejected);
+
+    let mut mixed_out = Vec::new();
+    let open_mixed = open_stream(
+        Cursor::new(&mixed_ct),
+        &mut mixed_out,
+        &[UnlockCredential::Identity(&pq_id)],
+        DecryptOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(open_mixed.pqc.assessment(), PqcAssessment::MixedClassical);
+    assert_eq!(open_mixed.pqc.kinds(), &["age-x25519".to_owned()]);
+    assert!(open_mixed.pqc.message().is_some());
+
+    // 3. Security HIGH-1: StrictAll rejects Unknown slots, and WarnClassical emits advisory for Unknown.
+    let unknown_slot = UnknownTestSlot([0x44u8; 32]);
+    let mut unknown_ct = Vec::new();
+    seal_stream(
+        Cursor::new(b"unknown-slot"),
+        &mut unknown_ct,
+        &[SealTarget::Custom(&unknown_slot)],
+        EncryptOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        open_stream(
+            Cursor::new(&unknown_ct),
+            &mut Vec::new(),
+            &[UnlockCredential::Custom(&unknown_slot)],
+            DecryptOptions {
+                pqc: PqcPolicy::new(PqcEnforcement::StrictAll),
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+        .code(),
+        ErrorCode::PqcPolicyRejected
+    );
+    let open_unknown = open_stream(
+        Cursor::new(&unknown_ct),
+        &mut Vec::new(),
+        &[UnlockCredential::Custom(&unknown_slot)],
+        DecryptOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(open_unknown.pqc.assessment(), PqcAssessment::Unknown);
+    assert!(open_unknown.pqc.message().is_some());
+
+    // 4. API HIGH-2: .age rejects Argon2id and PBKDF2 instead of silently downgrading to scrypt.
+    let pass = SecretBytes::from_slice(b"age-kdf-reject");
+    for kdf in [
+        PassphraseKdf::Argon2id(Argon2Params::default()),
+        PassphraseKdf::Pbkdf2Sha256(Pbkdf2Params::default()),
+    ] {
+        let err = seal_stream(
+            Cursor::new(b"nope"),
+            &mut Vec::new(),
+            &[SealTarget::Passphrase {
+                passphrase: &pass,
+                kdf,
+            }],
+            EncryptOptions {
+                format: ContainerFormat::Age,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::UnsupportedFormat);
+    }
+
+    // 5. Security MEDIUM-3: RecoveryKeyV1 0x000A uses 72B body with fresh 16B random salt per seal.
+    let mut rk_ct_a = Vec::new();
+    let mut rk_ct_b = Vec::new();
+    seal_stream(
+        Cursor::new(b"rk-salt-test"),
+        &mut rk_ct_a,
+        &[SealTarget::RecoveryKey(&rk)],
+        EncryptOptions::default(),
+    )
+    .unwrap();
+    seal_stream(
+        Cursor::new(b"rk-salt-test"),
+        &mut rk_ct_b,
+        &[SealTarget::RecoveryKey(&rk)],
+        EncryptOptions::default(),
+    )
+    .unwrap();
+    let insp_a = inspect_stream(Cursor::new(&rk_ct_a), &OpenLimits::default()).unwrap();
+    assert_eq!(insp_a.slots[0].slot_kind, SlotKind::RecoveryKeyV1);
+    assert_eq!(insp_a.slots[0].body_len, 72);
+    assert_eq!(insp_a.slots[0].key_id, Some(rk.key_id()));
+    assert_ne!(&rk_ct_a[50..122], &rk_ct_b[50..122]);
+
+    // 6. Security MEDIUM-4: batch containing framing/truncation error writes ZERO bytes to output.
+    let two_chunks: Vec<u8> = (0..(65_536 + 1024))
+        .map(|i| u8::try_from(i & 0xff).unwrap_or(0))
+        .collect();
+    let mut two_chunk_ct = Vec::new();
+    seal_stream(
+        Cursor::new(&two_chunks),
+        &mut two_chunk_ct,
+        &[SealTarget::RecoveryKey(&rk)],
+        EncryptOptions {
+            chunk_size_bytes: 65_536,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // Truncate inside chunk 1 to < 16 bytes so batch 0 hits pending_err while chunk 0 is in batch!
+    let truncated_batch = &two_chunk_ct[..two_chunk_ct.len() - 1024 - 8];
+    let mut zero_output = Vec::new();
+    let err_trunc = open_stream(
+        Cursor::new(truncated_batch),
+        &mut zero_output,
+        &[UnlockCredential::RecoveryKey(&rk)],
+        DecryptOptions::default(),
+    )
+    .unwrap_err();
+    assert_eq!(err_trunc.code(), ErrorCode::Truncated);
+    assert!(
+        zero_output.is_empty(),
+        "open_stream must write 0 bytes when batch hits framing/truncation error"
+    );
+
+    // 7. API HIGH-3 & QA MEDIUM-5: EncryptOptions honors OpenLimits and KdfBudget wakeup on cancel.
+    let tight_limits = OpenLimits {
+        max_slot_body_bytes: 32,
+        ..Default::default()
+    };
+    let err_lim = seal_stream(
+        Cursor::new(b"limits-check"),
+        &mut Vec::new(),
+        &[SealTarget::RecoveryKey(&rk)],
+        EncryptOptions {
+            limits: Some(&tight_limits),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err_lim.code(), ErrorCode::LimitExceeded);
+
+    let budget = KdfBudget::new(NonZeroUsize::new(1).unwrap(), Duration::from_secs(1));
+    let held = budget.acquire(None).unwrap();
+    let cancel_b = CancelFlag::new();
+    let b1 = budget.clone();
+    let cb = cancel_b.clone();
+    let t_b = std::thread::spawn(move || b1.acquire(Some(&cb)).map(|_| ()).map_err(|e| e.code()));
+    let b2 = budget.clone();
+    let t_c = std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        let permit = b2.acquire(None).unwrap();
+        let elapsed = start.elapsed();
+        drop(permit);
+        elapsed
+    });
+    std::thread::sleep(Duration::from_millis(10));
+    cancel_b.cancel();
+    drop(held);
+    assert_eq!(t_b.join().unwrap().unwrap_err(), ErrorCode::Cancelled);
+    let waiter_c_elapsed = t_c.join().unwrap();
+    assert!(
+        waiter_c_elapsed < Duration::from_millis(45),
+        "waiter C stalled for {waiter_c_elapsed:?}"
+    );
+
+    // 8. API HIGH-6: extract_unverified_ssh_public_key without error detail smuggling.
+    let err_ssh = Identity::read(ENCRYPTED_SSH_ED25519_16_ROUNDS.as_bytes(), None).unwrap_err();
+    assert_eq!(err_ssh.code(), ErrorCode::PassphraseMissing);
+    assert!(err_ssh.detail().is_none());
+    let extracted = extract_unverified_ssh_public_key(ENCRYPTED_SSH_ED25519_16_ROUNDS.as_bytes())
+        .unwrap()
+        .expect("ssh pubkey extracted");
+    assert_eq!(extracted.kind(), RecipientKind::SshEd25519);
+    assert!(
+        extract_unverified_ssh_public_key(pq.private_pem_or_bech32.expose())
+            .unwrap()
+            .is_none()
+    );
+
+    // 9. QA MEDIUM-4: 4 MiB chunk size parallel roundtrip across 10 MiB payload.
+    let big_4m: Vec<u8> = (0..(10 * 1024 * 1024 + 17))
+        .map(|i| u8::try_from((i * 13) & 0xff).unwrap_or(0))
+        .collect();
+    let mut big_4m_ct = Vec::new();
+    seal_stream(
+        Cursor::new(&big_4m),
+        &mut big_4m_ct,
+        &[SealTarget::RecoveryKey(&rk)],
+        EncryptOptions {
+            chunk_size_bytes: 4 * 1024 * 1024,
+            known_total_bytes: Some(u64::try_from(big_4m.len()).unwrap()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut big_4m_out = Vec::new();
+    open_stream(
+        Cursor::new(&big_4m_ct),
+        &mut big_4m_out,
+        &[UnlockCredential::RecoveryKey(&rk)],
+        DecryptOptions {
+            known_ciphertext_bytes: Some(u64::try_from(big_4m_ct.len()).unwrap()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(big_4m_out, big_4m);
 }

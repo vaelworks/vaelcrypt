@@ -23,14 +23,14 @@ fn observer_panic_unwinds_cleans_staging_and_releases_extraction_slot() {
     let source = root.join("source");
     fs::write(&source, b"payload").unwrap();
     let archive = root.join("archive.tar.zst.vcrypt");
-    let (pub_create, _) = create_archive(
+    let created = create_archive(
         &[source],
         &archive,
         &[SealTarget::Recipient(&key.public)],
         ArchiveOptions::default(),
     )
     .unwrap();
-    assert_eq!(pub_create, Publication::Synced);
+    assert_eq!(created.publication, Publication::Synced);
     let ciphertext = fs::read(archive).unwrap();
     let destination = root.join("destination");
     let competing = root.join("competing");
@@ -74,13 +74,13 @@ fn observer_panic_unwinds_cleans_staging_and_releases_extraction_slot() {
     }));
 
     let id = load_id();
-    let (publication, _) = extract_archive(
+    let extracted = extract_archive(
         ciphertext.as_slice(),
         &destination,
         &[UnlockCredential::Identity(&id)],
         DecryptOptions::default(),
     )
     .unwrap();
-    assert_eq!(publication, Publication::Synced);
+    assert_eq!(extracted.publication, Publication::Synced);
     assert_eq!(fs::read(destination.join("source")).unwrap(), b"payload");
 }

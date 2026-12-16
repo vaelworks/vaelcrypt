@@ -2,9 +2,10 @@
 
 use std::{
     fmt,
+    io::{self, Read},
     num::NonZeroUsize,
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -176,15 +177,26 @@ impl RecoveryKey {
                 "invalid recovery key prefix; expected VCR1",
             ));
         }
-        let bytes = Zeroizing::new(checked.byte_iter().collect::<Vec<u8>>());
-        let array: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
-            Error::new(
+        let mut array = Zeroizing::new([0u8; 32]);
+        let mut idx = 0usize;
+        for b in checked.byte_iter() {
+            if idx >= 32 {
+                return Err(Error::new(
+                    ErrorCode::InvalidInput,
+                    "invalid VCR1 recovery key payload length",
+                ));
+            }
+            array[idx] = b;
+            idx += 1;
+        }
+        if idx != 32 {
+            return Err(Error::new(
                 ErrorCode::InvalidInput,
                 "invalid VCR1 recovery key payload length",
-            )
-        })?;
+            ));
+        }
         Ok(Self {
-            secret: KeyBytes::new(array),
+            secret: KeyBytes::new(*array),
         })
     }
 
@@ -476,11 +488,60 @@ impl Drop for KdfPermit<'_> {
     }
 }
 
+static CACHED_PARALLELISM: OnceLock<Option<usize>> = OnceLock::new();
+
+fn cached_available_parallelism() -> Option<usize> {
+    *CACHED_PARALLELISM.get_or_init(|| {
+        std::thread::available_parallelism()
+            .ok()
+            .map(NonZeroUsize::get)
+    })
+}
+
+/// Reads up to `max_bytes` from `input` into a pre-allocated [`Zeroizing<Vec<u8>>`] without
+/// ever letting `Vec::realloc` copy and free unzeroized secret bytes.
+pub(crate) fn read_secret_bounded(
+    mut input: impl Read,
+    max_bytes: usize,
+    too_large_msg: &'static str,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let limit_plus_one = max_bytes.saturating_add(1);
+    let init_len = limit_plus_one.clamp(1, 64 * 1024);
+    let mut buf = Zeroizing::new(vec![0u8; init_len]);
+    let mut pos = 0usize;
+
+    loop {
+        if pos == buf.len() {
+            if pos > max_bytes {
+                return Err(Error::new(ErrorCode::LimitExceeded, too_large_msg));
+            }
+            let next_len = buf.len().saturating_mul(2).min(limit_plus_one);
+            let mut next = Zeroizing::new(vec![0u8; next_len]);
+            next[..pos].copy_from_slice(&buf[..pos]);
+            buf.zeroize();
+            buf = next;
+        }
+        match input.read(&mut buf[pos..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                pos += n;
+                if pos > max_bytes {
+                    return Err(Error::new(ErrorCode::LimitExceeded, too_large_msg));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    buf[pos..].zeroize();
+    buf.truncate(pos);
+    Ok(buf)
+}
+
 impl Default for KdfBudget {
     fn default() -> Self {
-        let default_concurrency = std::thread::available_parallelism()
-            .map_or(4, NonZeroUsize::get)
-            .min(4);
+        let default_concurrency = cached_available_parallelism().unwrap_or(4).min(4);
         Self::new(
             NonZeroUsize::new(default_concurrency).unwrap_or(NonZeroUsize::MIN),
             Duration::from_secs(30),
@@ -516,11 +577,15 @@ impl KdfBudget {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         while *active >= self.inner.max {
-            if let Some(flag) = cancel {
-                flag.check()?;
+            if let Some(flag) = cancel
+                && let Err(err) = flag.check()
+            {
+                self.inner.condvar.notify_one();
+                return Err(err);
             }
             let now = Instant::now();
             if now >= deadline {
+                self.inner.condvar.notify_one();
                 return Err(Error::new(
                     ErrorCode::LimitExceeded,
                     "KDF concurrency budget timed out",
@@ -534,8 +599,11 @@ impl KdfBudget {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             active = guard;
         }
-        if let Some(flag) = cancel {
-            flag.check()?;
+        if let Some(flag) = cancel
+            && let Err(err) = flag.check()
+        {
+            self.inner.condvar.notify_one();
+            return Err(err);
         }
         *active += 1;
         Ok(KdfPermit {
@@ -629,11 +697,7 @@ impl OpenLimits {
 
     pub(crate) fn effective_threads(&self) -> usize {
         self.max_threads.map_or_else(
-            || {
-                std::thread::available_parallelism()
-                    .map_or(1, NonZeroUsize::get)
-                    .min(16)
-            },
+            || cached_available_parallelism().unwrap_or(1).min(16),
             NonZeroUsize::get,
         )
     }

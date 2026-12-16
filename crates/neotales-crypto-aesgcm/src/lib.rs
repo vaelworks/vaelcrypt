@@ -51,13 +51,15 @@
 mod error;
 mod format;
 
+use std::{fmt, ops::Deref};
+
 use aes_gcm::{
     Aes128Gcm, Aes256Gcm, Nonce, Tag,
     aead::{AeadInOut, KeyInit, inout::InOutBuf},
 };
 use pbkdf2::pbkdf2_hmac;
 use sha2::{Sha256, Sha384, Sha512};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub use error::{Error, ErrorCode, Result};
 pub use format::{
@@ -71,6 +73,68 @@ pub use format::{
 #[must_use]
 pub const fn crate_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
+}
+
+/// Variable-length secret plaintext buffer that zeroizes on drop and redacts `Debug`.
+///
+/// Intentionally omits `Clone` and `Display` to prevent accidental secret copying or logging.
+#[derive(ZeroizeOnDrop)]
+pub struct SecretBytes(Zeroizing<Vec<u8>>);
+
+impl SecretBytes {
+    /// Wraps raw secret bytes; takes ownership so the caller's buffer is not duplicated.
+    #[must_use]
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+
+    pub(crate) fn from_zeroizing(bytes: Zeroizing<Vec<u8>>) -> Self {
+        Self(bytes)
+    }
+
+    /// Exposes the raw secret bytes as a slice.
+    #[must_use]
+    pub fn expose(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// Returns the raw secret bytes as a slice (alias for [`Self::expose`]).
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// Returns the number of secret bytes.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Returns `true` if the secret buffer is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl AsRef<[u8]> for SecretBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Deref for SecretBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SecretBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SecretBytes([REDACTED])")
+    }
 }
 
 /// Encrypts `plaintext` into a single-shot AES-GCM binary envelope using a fresh OS CSPRNG
@@ -131,11 +195,7 @@ pub fn encrypt(password: &[u8], plaintext: &[u8], options: &EncryptOptions) -> R
 /// - [`ErrorCode::LimitExceeded`], [`ErrorCode::InvalidHeader`], or
 ///   [`ErrorCode::UnsupportedProfile`] from pre-KDF [`parse_header`] validation.
 /// - [`ErrorCode::AuthFailed`] if authentication tag verification fails.
-pub fn decrypt(
-    password: &[u8],
-    envelope: &[u8],
-    limits: &OpenLimits,
-) -> Result<Zeroizing<Vec<u8>>> {
+pub fn decrypt(password: &[u8], envelope: &[u8], limits: &OpenLimits) -> Result<SecretBytes> {
     if password.is_empty() {
         return Err(Error::new(
             ErrorCode::EmptyPassword,
@@ -203,7 +263,7 @@ pub fn decrypt(
         ));
     }
 
-    Ok(plaintext)
+    Ok(SecretBytes::from_zeroizing(plaintext))
 }
 
 fn encrypt_with_salt_and_nonce_inner(

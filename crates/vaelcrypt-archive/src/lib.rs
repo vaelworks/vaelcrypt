@@ -28,7 +28,8 @@ pub use error::{Error, ErrorCode, Result};
 ))]
 pub use native_archive::create_archive_to;
 pub use native_archive::{
-    ArchiveOptions, create_archive, extract_archive, extract_checked_archive,
+    ArchiveCreateReport, ArchiveExtractReport, ArchiveOptions, create_archive, extract_archive,
+    extract_checked_archive,
 };
 #[cfg(any(
     target_os = "linux",
@@ -38,11 +39,6 @@ pub use native_archive::{
     )
 ))]
 pub use platform::platform_tree::VerifiedCiphertextTarget;
-#[cfg(all(windows, feature = "experimental-library-output"))]
-pub use platform::platform_tree::{
-    ReviewedWindowsPath, WindowsLibraryVolume, review_windows_library_volume, review_windows_path,
-    windows_file_identity,
-};
 pub use platform::private_output::{
     write_checked_private_file, write_new_ciphertext_file, write_new_file, write_new_unnamed_file,
 };
@@ -122,8 +118,15 @@ pub const fn crate_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-/// Internal helper exposing parent-syncing ciphertext publication to `vaelcrypt` facade.
-#[doc(hidden)]
+/// Publishes a new ciphertext file via the atomic, parent-syncing staging backend.
+///
+/// Unlike [`write_new_ciphertext_file`], which discards the directory durability result,
+/// this returns [`Publication`] so callers (`vaelcrypt`) can distinguish [`Publication::Synced`]
+/// from [`Publication::DurabilityUnconfirmed`] without retrying an already-committed output.
+///
+/// # Errors
+///
+/// Same as [`write_new_ciphertext_file`].
 pub fn publish_new_ciphertext_file(
     path: &std::path::Path,
     write: impl FnOnce(&mut std::fs::File) -> Result<()>,

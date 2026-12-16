@@ -12,7 +12,6 @@ use neotales_crypto_file::{
 };
 
 use crate::Publication;
-use crate::error::Result;
 #[cfg(not(any(
     target_os = "linux",
     all(
@@ -20,7 +19,19 @@ use crate::error::Result;
         any(target_os = "macos", windows)
     )
 )))]
-use crate::error::{Error, ErrorCode};
+use crate::error::Error;
+#[cfg(any(
+    not(any(
+        target_os = "linux",
+        all(
+            feature = "experimental-archive-output",
+            any(target_os = "macos", windows)
+        )
+    )),
+    doc
+))]
+use crate::error::ErrorCode;
+use crate::error::Result;
 
 #[cfg(any(
     target_os = "linux",
@@ -32,6 +43,7 @@ use crate::error::{Error, ErrorCode};
 mod write;
 
 /// Password handoff mode for [`create_encrypted_zip`].
+#[non_exhaustive]
 pub enum ZipHandoff<'a> {
     /// Normal mode: encrypt the generated 256-bit password and whole-ZIP SHA-256 digest
     /// into `password.age` (`ContainerFormat::Age`) for 1–128 trusted recipients.
@@ -75,6 +87,7 @@ impl fmt::Debug for ZipExportOptions<'_> {
 }
 
 /// Result returned by [`create_encrypted_zip`] and [`create_recipient_zip_to`].
+#[non_exhaustive]
 #[derive(Debug)]
 pub struct ZipExportReport {
     /// Atomic directory publication outcome.

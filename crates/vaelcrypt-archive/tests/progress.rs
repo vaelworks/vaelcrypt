@@ -54,7 +54,7 @@ fn archive_and_extract_observers_report_ordered_events_for_vcrypt_and_age() {
     {
         let archive_path = dir.path().join(format!("bundle-{idx}.arc"));
         let mut sealed = Vec::new();
-        let (pub_create, _) = create_archive(
+        let created = create_archive(
             &inputs,
             &archive_path,
             &[SealTarget::Recipient(&key.public)],
@@ -66,12 +66,12 @@ fn archive_and_extract_observers_report_ordered_events_for_vcrypt_and_age() {
             },
         )
         .unwrap();
-        assert_eq!(pub_create, vaelcrypt_archive::Publication::Synced);
+        assert_eq!(created.publication, vaelcrypt_archive::Publication::Synced);
         assert_monotonic_bytes(&sealed, false);
 
         let dest = dir.path().join(format!("restored-{idx}"));
         let mut opened = Vec::new();
-        let (pub_extract, _) = extract_archive(
+        let extracted = extract_archive(
             fs::File::open(&archive_path).unwrap(),
             &dest,
             &[UnlockCredential::Identity(&identity)],
@@ -81,7 +81,10 @@ fn archive_and_extract_observers_report_ordered_events_for_vcrypt_and_age() {
             },
         )
         .unwrap();
-        assert_eq!(pub_extract, vaelcrypt_archive::Publication::Synced);
+        assert_eq!(
+            extracted.publication,
+            vaelcrypt_archive::Publication::Synced
+        );
         assert_monotonic_bytes(&opened, true);
         assert_eq!(
             fs::read(dest.join("first.bin")).unwrap().len(),

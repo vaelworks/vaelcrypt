@@ -47,6 +47,26 @@ const MAX_FLAT_ENTRIES: usize = 1024;
 const MAX_PATH_BYTES: usize = 1024;
 const MAX_PATH_DEPTH: usize = 24;
 
+/// Outcome returned by [`create_archive`] and [`create_archive_to`].
+#[non_exhaustive]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ArchiveCreateReport {
+    /// Atomic no-replace publication outcome.
+    pub publication: Publication,
+    /// Cryptographic sealing report for the underlying container.
+    pub seal: SealReport,
+}
+
+/// Outcome returned by [`extract_archive`] and [`extract_checked_archive`].
+#[non_exhaustive]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ArchiveExtractReport {
+    /// Atomic no-replace publication outcome.
+    pub publication: Publication,
+    /// Cryptographic decryption and verification report.
+    pub open: OpenReport,
+}
+
 /// Options controlling [`create_archive`] and [`create_archive_to`].
 pub struct ArchiveOptions<'a> {
     /// Output container format (default: [`ContainerFormat::VcryptV1`]).
@@ -124,7 +144,7 @@ pub fn create_archive(
     destination: &Path,
     targets: &[SealTarget<'_>],
     options: ArchiveOptions<'_>,
-) -> Result<(Publication, SealReport)> {
+) -> Result<ArchiveCreateReport> {
     validate_create_options(&options)?;
     let max_inputs = if options.flat {
         MAX_FLAT_ENTRIES
@@ -190,10 +210,10 @@ pub fn create_archive(
         Ok(())
     })?;
 
-    Ok((
+    Ok(ArchiveCreateReport {
         publication,
-        seal_report.expect("seal report populated on success"),
-    ))
+        seal: seal_report.expect("seal report populated on success"),
+    })
 }
 
 /// Streams an encrypted TAR+Zstd archive to an already verified [`crate::VerifiedCiphertextTarget`].
@@ -213,7 +233,7 @@ pub fn create_archive_to(
     target: crate::platform::platform_tree::VerifiedCiphertextTarget<'_>,
     targets: &[SealTarget<'_>],
     options: ArchiveOptions<'_>,
-) -> Result<(Publication, SealReport)> {
+) -> Result<ArchiveCreateReport> {
     validate_create_options(&options)?;
     let max_inputs = if options.flat {
         MAX_FLAT_ENTRIES
@@ -247,7 +267,7 @@ pub fn create_archive_to(
     #[cfg(windows)]
     let parent = target.parent_identity()?;
 
-    target.seal_with(|output| {
+    let (publication, seal) = target.seal_with(|output| {
         #[cfg(unix)]
         let staging = output.metadata()?;
         #[cfg(windows)]
@@ -261,7 +281,8 @@ pub fn create_archive_to(
             windows_exclusions: Some((&staging, &parent)),
         };
         stream_pack_and_seal(output, &inputs, &checks, targets, options)
-    })
+    })?;
+    Ok(ArchiveCreateReport { publication, seal })
 }
 
 fn validate_create_options(options: &ArchiveOptions<'_>) -> Result<()> {
@@ -291,6 +312,7 @@ fn stream_pack_and_seal(
         public_metadata: None,
         pqc: options.pqc,
         known_total_bytes: None,
+        limits: None,
         cancel: options.cancel,
         progress: options.progress,
     };
@@ -335,25 +357,35 @@ fn stream_pack_and_seal(
 /// No destination is published until both archive framing and encryption authenticate
 /// through EOF.
 ///
+/// # Single-flight concurrency limit
+///
+/// Only one archive extraction may execute concurrently within the current process
+/// (enforced via a process-global non-blocking extraction lock so the ciphertext byte
+/// budget and descriptor budget cannot be multiplied by concurrent calls). A second
+/// overlapping call immediately fails with [`ErrorCode::LimitExceeded`].
+///
 /// # Errors
 ///
 /// Returns [`ErrorCode::ArchiveUnsupported`] when disabled on this platform/build or for
 /// unsupported container formats (armored `.age`, ZIP, raw TAR), [`ErrorCode::OutputExists`]
 /// if `destination` already exists, [`ErrorCode::ArchiveDestination`] if the parent is not
-/// private (`0700`) under link-free ancestry, [`ErrorCode::LimitExceeded`] on concurrency/budget
-/// overruns, [`ErrorCode::CleanupFailed`] if rollback failed, or [`ErrorCode::Crypto`] /
-/// [`ErrorCode::InvalidStream`].
+/// private (`0700`) under link-free ancestry, [`ErrorCode::LimitExceeded`] on concurrent
+/// extraction attempts or budget overruns, [`ErrorCode::CleanupFailed`] if rollback failed,
+/// or [`ErrorCode::Crypto`] / [`ErrorCode::InvalidStream`].
 pub fn extract_archive(
     input: impl io::Read,
     destination: &Path,
     credentials: &[UnlockCredential<'_>],
     options: DecryptOptions<'_>,
-) -> Result<(Publication, OpenReport)> {
+) -> Result<ArchiveExtractReport> {
     extract_checked_archive(input, destination, credentials, options, &|_| Ok(()))
 }
 
 /// Extracts with an additional ancestry check on the retained output parent descriptors
 /// before staging and again before commit.
+///
+/// Shares the process-global single-flight extraction lock documented on
+/// [`extract_archive`].
 ///
 /// # Errors
 ///
@@ -364,7 +396,7 @@ pub fn extract_checked_archive(
     credentials: &[UnlockCredential<'_>],
     options: DecryptOptions<'_>,
     check: &dyn Fn(&[File]) -> Result<()>,
-) -> Result<(Publication, OpenReport)> {
+) -> Result<ArchiveExtractReport> {
     #[cfg(any(
         target_os = "linux",
         all(

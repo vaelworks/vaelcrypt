@@ -5,8 +5,8 @@ use std::time::Instant;
 
 use neotales_crypto_aescbc::{
     DEFAULT_MAX_INPUT_BYTES, DEFAULT_MAX_METADATA_BYTES, EncryptOptions, ErrorCode, FORMAT_VERSION,
-    HEADER_LEN, HashAlgorithm, IV_LEN, KeySize, OpenLimits, crate_version, decrypt, encrypt,
-    parse_header,
+    HEADER_LEN, HashAlgorithm, IV_LEN, KeySize, OpenLimits, SecretBytes, crate_version, decrypt,
+    encrypt, parse_header,
 };
 
 #[derive(Debug)]
@@ -484,4 +484,51 @@ fn empty_password_and_pre_kdf_limits() {
             .code(),
         ErrorCode::InvalidHeader
     );
+    assert_eq!(
+        ErrorCode::InvalidHeader.code_str(),
+        ErrorCode::InvalidHeader.as_str()
+    );
+}
+
+#[test]
+fn custom_max_metadata_bytes_above_default_is_respected() {
+    let custom_limit = 2 * 1024 * 1024;
+    let large_meta = vec![0x42u8; DEFAULT_MAX_METADATA_BYTES + 4096];
+
+    // Default EncryptOptions rejects > 1 MiB metadata.
+    assert_eq!(
+        encrypt(
+            b"pw",
+            b"payload",
+            &large_meta,
+            &EncryptOptions::dotnet_compat()
+        )
+        .unwrap_err()
+        .code(),
+        ErrorCode::LimitExceeded
+    );
+
+    // Custom 2 MiB EncryptOptions accepts > 1 MiB metadata, and default OpenLimits rejects it.
+    let opts = EncryptOptions::dotnet_compat().with_max_metadata_bytes(custom_limit);
+    let env = encrypt(b"pw", b"payload", &large_meta, &opts).unwrap();
+    assert_eq!(
+        decrypt(b"pw", &env, &OpenLimits::dotnet_strict())
+            .unwrap_err()
+            .code(),
+        ErrorCode::LimitExceeded
+    );
+
+    // Custom 2 MiB OpenLimits decrypts cleanly and returns SecretBytes.
+    let limits = OpenLimits::dotnet_strict().with_max_metadata_bytes(custom_limit);
+    let opened = decrypt(b"pw", &env, &limits).unwrap();
+    assert_eq!(opened.plaintext.expose(), b"payload");
+    assert_eq!(opened.metadata(), large_meta.as_slice());
+
+    let (pt, meta) = opened.into_parts();
+    assert_eq!(pt.as_slice(), b"payload");
+    assert_eq!(meta.len(), large_meta.len());
+
+    let secret = SecretBytes::new(b"cbc-secret".to_vec());
+    assert_eq!(format!("{secret:?}"), "SecretBytes([REDACTED])");
+    assert_eq!(&*secret, b"cbc-secret");
 }

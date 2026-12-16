@@ -12,7 +12,6 @@ description = "Low-level age v1, .vcrypt container, AEAD, HPKE, and key-derivati
 [features]
 default = ["parallel"]
 parallel = ["dep:rayon"]
-fips = ["dep:aws-lc-rs"]
 
 [dependencies]
 neotales-age.workspace = true
@@ -34,7 +33,6 @@ zeroize.workspace = true
 getrandom.workspace = true
 time.workspace = true
 rayon = { workspace = true, optional = true }
-aws-lc-rs = { workspace = true, optional = true }
 
 [lints]
 workspace = true

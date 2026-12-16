@@ -8,7 +8,7 @@ use std::{
     str::FromStr,
 };
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use unicode_normalization::UnicodeNormalization as _;
 
 use crate::{
@@ -27,8 +27,21 @@ const LIGHT_ACCENT: Rgb = Rgb([0x75, 0x29, 0x76]);
 const DARK_ACCENT: Rgb = Rgb([0xDC, 0xA0, 0xEE]);
 
 /// An opaque sRGB color expressed as `[red, green, blue]`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Rgb(pub [u8; 3]);
+
+impl Serialize for Rgb {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Rgb {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        raw.parse::<Self>().map_err(de::Error::custom)
+    }
+}
 
 impl Rgb {
     /// Returns the WCAG 2.x relative-luminance contrast ratio (`1.0..=21.0`) against `other`.
@@ -122,6 +135,7 @@ impl fmt::Display for Rgb {
 /// Validated zero-cyan terminal theme preference.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "kebab-case")]
+#[non_exhaustive]
 pub enum TerminalTheme {
     /// Uncolored output (default).
     #[default]

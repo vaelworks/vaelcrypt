@@ -32,7 +32,7 @@ const XWING_SLOT_BODY_LEN: usize = 4 + XWING_ENC_LEN + WRAPPED_DEK_LEN; // 1172 
 const ARGON2_SLOT_BODY_LEN: usize = 4 + 4 + 4 + 16 + WRAPPED_DEK_LEN; // 76 bytes
 const SCRYPT_SLOT_BODY_LEN: usize = 1 + 4 + 4 + 16 + WRAPPED_DEK_LEN; // 73 bytes
 const PBKDF2_SLOT_BODY_LEN: usize = 4 + 16 + WRAPPED_DEK_LEN; // 68 bytes
-const RECOVERY_SLOT_BODY_LEN: usize = 8 + WRAPPED_DEK_LEN; // 56 bytes
+const RECOVERY_SLOT_BODY_LEN: usize = 8 + 16 + WRAPPED_DEK_LEN; // 72 bytes
 
 /// `.vcrypt` v1 key-slot type identifier (`u16` on wire).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -186,25 +186,19 @@ impl Default for Pbkdf2Params {
 
 /// Symmetric passphrase KDF selection for `.vcrypt` v1 encryption.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum PassphraseKdf {
-    /// Argon2id v0x13 (default in non-FIPS builds).
+    /// Argon2id v0x13 (default).
     Argon2id(Argon2Params),
-    /// Scrypt (compatibility / non-FIPS).
+    /// Scrypt (compatibility).
     Scrypt(ScryptParams),
-    /// PBKDF2-HMAC-SHA-256 (default and mandatory in `--features fips` builds).
+    /// PBKDF2-HMAC-SHA-256 (FIPS-compatible KDF parameter option).
     Pbkdf2Sha256(Pbkdf2Params),
 }
 
 impl Default for PassphraseKdf {
     fn default() -> Self {
-        #[cfg(feature = "fips")]
-        {
-            Self::Pbkdf2Sha256(Pbkdf2Params::default())
-        }
-        #[cfg(not(feature = "fips"))]
-        {
-            Self::Argon2id(Argon2Params::default())
-        }
+        Self::Argon2id(Argon2Params::default())
     }
 }
 
@@ -269,6 +263,12 @@ impl SlotWrapContext<'_> {
 
     /// Seals the 32-byte `dek` with `slot_kek` using the container's AEAD cipher, zero nonce,
     /// and canonical `slot_aad`, returning the 48-byte `wrapped_dek`.
+    ///
+    /// # Security Invariant
+    ///
+    /// Because DEK wrapping uses a fixed all-zero 96-bit nonce (`[0u8; 12]`), each `slot_kek`
+    /// **must** be unique per `(file_id, dek)` encryption (mix fresh per-slot CSPRNG entropy
+    /// into `slot_kek` if wrapping a new DEK or rotating keys under the same `file_id`).
     ///
     /// # Errors
     ///
@@ -397,6 +397,7 @@ pub trait SlotCredential {
 
 /// Heterogeneous encryption target accepted by [`crate::seal_stream`] and
 /// [`crate::export_to_age_stream`].
+#[non_exhaustive]
 pub enum SealTarget<'a> {
     /// Asymmetric recipient (`age1pq1...`, `age1...`, `ssh-*`, `age1tag*`, plugin).
     Recipient(&'a Recipient),
@@ -524,6 +525,7 @@ impl SealTarget<'_> {
 
 /// Heterogeneous decryption credential accepted by [`crate::open_stream`] and
 /// [`crate::export_to_age_stream`].
+#[non_exhaustive]
 pub enum UnlockCredential<'a> {
     /// Private key identity (`AGE-SECRET-KEY-*`, SSH PEM, or plugin).
     Identity(&'a Identity),
@@ -732,15 +734,12 @@ fn unwrap_identity_slot(
                 "invalid mlkem768x25519 slot body length",
             ));
         }
-        let sk_bytes = identity.xwing_private_key_bytes()?;
-        let sk = <XWingRejectNonContrib as KemTrait>::PrivateKey::from_bytes(&*sk_bytes)
-            .map_err(|_| Error::new(ErrorCode::InvalidInput, "invalid XWing private key"))?;
-        let pk = XWingRejectNonContrib::sk_to_pk(&sk);
-        let pk_bytes = pk.to_bytes();
-        let expected_tag = Sha256::digest(pk_bytes.as_slice());
-        if !bool::from(slot_body[..4].ct_eq(&expected_tag[..4])) {
+        let (sk_bytes, expected_tag) = identity.xwing_unwrap_material()?;
+        if !bool::from(slot_body[..4].ct_eq(expected_tag)) {
             return Ok(None);
         }
+        let sk = <XWingRejectNonContrib as KemTrait>::PrivateKey::from_bytes(sk_bytes)
+            .map_err(|_| Error::new(ErrorCode::InvalidInput, "invalid XWing private key"))?;
         let enc = <XWingRejectNonContrib as KemTrait>::EncappedKey::from_bytes(
             &slot_body[4..4 + XWING_ENC_LEN],
         )
@@ -810,7 +809,7 @@ fn encode_age_stanza_slot(stanza: &Stanza, wrapped: &[u8; WRAPPED_DEK_LEN]) -> R
     Ok(out)
 }
 
-fn decode_age_stanza_slot(bytes: &[u8]) -> Result<(Stanza, &[u8])> {
+pub(crate) fn decode_age_stanza_slot(bytes: &[u8]) -> Result<(Stanza, &[u8])> {
     let mut cur = SlotCursor::new(bytes);
     let type_len = usize::from(cur.read_u8()?);
     if type_len == 0 {
@@ -868,57 +867,35 @@ fn wrap_passphrase_slot(
     let salt = ctx.random_16()?;
     match kdf {
         PassphraseKdf::Argon2id(params) => {
-            #[cfg(feature = "fips")]
-            {
-                let _ = params;
-                Err(Error::new(
-                    ErrorCode::KdfParametersRejected,
-                    "Argon2id is forbidden in FIPS mode",
-                ))
-            }
-            #[cfg(not(feature = "fips"))]
-            {
-                validate_argon2_params(params, limits)?;
-                let _permit = limits.kdf_budget.acquire(ctx.cancel)?;
-                let kek = derive_argon2id_kek(passphrase.expose(), &salt, params)?;
-                let wrapped = ctx.wrap_with_kek(&kek, SlotKind::PassphraseArgon2id, dek)?;
-                let mut body = Vec::with_capacity(ARGON2_SLOT_BODY_LEN);
-                body.extend_from_slice(&params.m_kib.to_be_bytes());
-                body.extend_from_slice(&params.t_cost.to_be_bytes());
-                body.extend_from_slice(&params.p_cost.to_be_bytes());
-                body.extend_from_slice(&salt);
-                body.extend_from_slice(&wrapped);
-                Ok(body)
-            }
+            validate_argon2_params(params, limits)?;
+            let _permit = limits.kdf_budget.acquire(ctx.cancel)?;
+            let kek = derive_argon2id_kek(passphrase.expose(), &salt, params)?;
+            let wrapped = ctx.wrap_with_kek(&kek, SlotKind::PassphraseArgon2id, dek)?;
+            let mut body = Vec::with_capacity(ARGON2_SLOT_BODY_LEN);
+            body.extend_from_slice(&params.m_kib.to_be_bytes());
+            body.extend_from_slice(&params.t_cost.to_be_bytes());
+            body.extend_from_slice(&params.p_cost.to_be_bytes());
+            body.extend_from_slice(&salt);
+            body.extend_from_slice(&wrapped);
+            Ok(body)
         }
         PassphraseKdf::Scrypt(params) => {
-            #[cfg(feature = "fips")]
-            {
-                let _ = params;
-                Err(Error::new(
-                    ErrorCode::KdfParametersRejected,
-                    "scrypt is forbidden in FIPS mode",
-                ))
-            }
-            #[cfg(not(feature = "fips"))]
-            {
-                validate_scrypt_params(params, limits)?;
-                let _permit = limits.kdf_budget.acquire(ctx.cancel)?;
-                let kek = derive_scrypt_kek(passphrase.expose(), &salt, params)?;
-                let wrapped = ctx.wrap_with_kek(&kek, SlotKind::PassphraseScrypt, dek)?;
-                let mut body = Vec::with_capacity(SCRYPT_SLOT_BODY_LEN);
-                body.push(params.log_n);
-                body.extend_from_slice(&params.r.to_be_bytes());
-                body.extend_from_slice(&params.p.to_be_bytes());
-                body.extend_from_slice(&salt);
-                body.extend_from_slice(&wrapped);
-                Ok(body)
-            }
+            validate_scrypt_params(params, limits)?;
+            let _permit = limits.kdf_budget.acquire(ctx.cancel)?;
+            let kek = derive_scrypt_kek(passphrase.expose(), &salt, params)?;
+            let wrapped = ctx.wrap_with_kek(&kek, SlotKind::PassphraseScrypt, dek)?;
+            let mut body = Vec::with_capacity(SCRYPT_SLOT_BODY_LEN);
+            body.push(params.log_n);
+            body.extend_from_slice(&params.r.to_be_bytes());
+            body.extend_from_slice(&params.p.to_be_bytes());
+            body.extend_from_slice(&salt);
+            body.extend_from_slice(&wrapped);
+            Ok(body)
         }
         PassphraseKdf::Pbkdf2Sha256(params) => {
             validate_pbkdf2_params(params, limits)?;
             let _permit = limits.kdf_budget.acquire(ctx.cancel)?;
-            let kek = derive_pbkdf2_kek(passphrase.expose(), &salt, params.iterations)?;
+            let kek = derive_pbkdf2_kek(passphrase.expose(), &salt, params.iterations);
             let wrapped = ctx.wrap_with_kek(&kek, SlotKind::PassphrasePbkdf2Sha256, dek)?;
             let mut body = Vec::with_capacity(PBKDF2_SLOT_BODY_LEN);
             body.extend_from_slice(&params.iterations.to_be_bytes());
@@ -942,79 +919,52 @@ fn unwrap_passphrase_slot(
     }
     match ctx.slot_kind {
         SlotKind::PassphraseArgon2id => {
-            #[cfg(feature = "fips")]
-            {
-                let _ = slot_body;
-                Err(Error::new(
-                    ErrorCode::KdfParametersRejected,
-                    "Argon2id slots are forbidden in FIPS mode",
-                ))
+            if slot_body.len() != ARGON2_SLOT_BODY_LEN {
+                return Err(Error::new(
+                    ErrorCode::InvalidHeader,
+                    "invalid Argon2id slot body length",
+                ));
             }
-            #[cfg(not(feature = "fips"))]
-            {
-                if slot_body.len() != ARGON2_SLOT_BODY_LEN {
-                    return Err(Error::new(
-                        ErrorCode::InvalidHeader,
-                        "invalid Argon2id slot body length",
-                    ));
-                }
-                let params = Argon2Params {
-                    m_kib: u32::from_be_bytes([
-                        slot_body[0],
-                        slot_body[1],
-                        slot_body[2],
-                        slot_body[3],
-                    ]),
-                    t_cost: u32::from_be_bytes([
-                        slot_body[4],
-                        slot_body[5],
-                        slot_body[6],
-                        slot_body[7],
-                    ]),
-                    p_cost: u32::from_be_bytes([
-                        slot_body[8],
-                        slot_body[9],
-                        slot_body[10],
-                        slot_body[11],
-                    ]),
-                };
-                validate_argon2_params(params, ctx.limits)?;
-                let salt = &slot_body[12..28];
-                let wrapped = &slot_body[28..];
-                let _permit = ctx.limits.kdf_budget.acquire(ctx.cancel)?;
-                let kek = derive_argon2id_kek(passphrase.expose(), salt, params)?;
-                ctx.unwrap_with_kek(&kek, wrapped)
-            }
+            let params = Argon2Params {
+                m_kib: u32::from_be_bytes([slot_body[0], slot_body[1], slot_body[2], slot_body[3]]),
+                t_cost: u32::from_be_bytes([
+                    slot_body[4],
+                    slot_body[5],
+                    slot_body[6],
+                    slot_body[7],
+                ]),
+                p_cost: u32::from_be_bytes([
+                    slot_body[8],
+                    slot_body[9],
+                    slot_body[10],
+                    slot_body[11],
+                ]),
+            };
+            validate_argon2_params(params, ctx.limits)?;
+            let salt = &slot_body[12..28];
+            let wrapped = &slot_body[28..];
+            let _permit = ctx.limits.kdf_budget.acquire(ctx.cancel)?;
+            let kek = derive_argon2id_kek(passphrase.expose(), salt, params)?;
+            ctx.unwrap_with_kek(&kek, wrapped)
         }
         SlotKind::PassphraseScrypt => {
-            #[cfg(feature = "fips")]
-            {
-                let _ = slot_body;
-                Err(Error::new(
-                    ErrorCode::KdfParametersRejected,
-                    "scrypt slots are forbidden in FIPS mode",
-                ))
+            if slot_body.len() != SCRYPT_SLOT_BODY_LEN {
+                return Err(Error::new(
+                    ErrorCode::InvalidHeader,
+                    "invalid scrypt slot body length",
+                ));
             }
-            #[cfg(not(feature = "fips"))]
-            {
-                if slot_body.len() != SCRYPT_SLOT_BODY_LEN {
-                    return Err(Error::new(
-                        ErrorCode::InvalidHeader,
-                        "invalid scrypt slot body length",
-                    ));
-                }
-                let params = ScryptParams {
-                    log_n: slot_body[0],
-                    r: u32::from_be_bytes([slot_body[1], slot_body[2], slot_body[3], slot_body[4]]),
-                    p: u32::from_be_bytes([slot_body[5], slot_body[6], slot_body[7], slot_body[8]]),
-                };
-                validate_scrypt_params(params, ctx.limits)?;
-                let salt = &slot_body[9..25];
-                let wrapped = &slot_body[25..];
-                let _permit = ctx.limits.kdf_budget.acquire(ctx.cancel)?;
-                let kek = derive_scrypt_kek(passphrase.expose(), salt, params)?;
-                ctx.unwrap_with_kek(&kek, wrapped)
-            }
+            let params = ScryptParams {
+                log_n: slot_body[0],
+                r: u32::from_be_bytes([slot_body[1], slot_body[2], slot_body[3], slot_body[4]]),
+                p: u32::from_be_bytes([slot_body[5], slot_body[6], slot_body[7], slot_body[8]]),
+            };
+            validate_scrypt_params(params, ctx.limits)?;
+            let salt = &slot_body[9..25];
+            let wrapped = &slot_body[25..];
+            let _permit = ctx.limits.kdf_budget.acquire(ctx.cancel)?;
+            let kek = derive_scrypt_kek(passphrase.expose(), salt, params)?;
+            ctx.unwrap_with_kek(&kek, wrapped)
         }
         SlotKind::PassphrasePbkdf2Sha256 => {
             if slot_body.len() != PBKDF2_SLOT_BODY_LEN {
@@ -1029,14 +979,13 @@ fn unwrap_passphrase_slot(
             let salt = &slot_body[4..20];
             let wrapped = &slot_body[20..];
             let _permit = ctx.limits.kdf_budget.acquire(ctx.cancel)?;
-            let kek = derive_pbkdf2_kek(passphrase.expose(), salt, iterations)?;
+            let kek = derive_pbkdf2_kek(passphrase.expose(), salt, iterations);
             ctx.unwrap_with_kek(&kek, wrapped)
         }
         _ => Ok(None),
     }
 }
 
-#[cfg(not(feature = "fips"))]
 fn validate_argon2_params(params: Argon2Params, limits: &OpenLimits) -> Result<()> {
     if params.m_kib < limits.min_argon2_m_kib
         || params.m_kib > limits.max_argon2_m_kib
@@ -1054,7 +1003,6 @@ fn validate_argon2_params(params: Argon2Params, limits: &OpenLimits) -> Result<(
     Ok(())
 }
 
-#[cfg(not(feature = "fips"))]
 fn derive_argon2id_kek(passphrase: &[u8], salt: &[u8], params: Argon2Params) -> Result<KeyBytes> {
     let argon_params = argon2::Params::new(params.m_kib, params.t_cost, params.p_cost, Some(32))
         .map_err(|_| Error::new(ErrorCode::KdfParametersRejected, "invalid Argon2id params"))?;
@@ -1069,7 +1017,6 @@ fn derive_argon2id_kek(passphrase: &[u8], salt: &[u8], params: Argon2Params) -> 
     Ok(kek)
 }
 
-#[cfg(not(feature = "fips"))]
 fn validate_scrypt_params(params: ScryptParams, limits: &OpenLimits) -> Result<()> {
     if params.log_n == 0
         || u32::from(params.log_n) > limits.max_scrypt_log_n
@@ -1087,7 +1034,6 @@ fn validate_scrypt_params(params: ScryptParams, limits: &OpenLimits) -> Result<(
     Ok(())
 }
 
-#[cfg(not(feature = "fips"))]
 fn derive_scrypt_kek(passphrase: &[u8], salt: &[u8], params: ScryptParams) -> Result<KeyBytes> {
     let scrypt_params = scrypt::Params::new(params.log_n, params.r, params.p)
         .map_err(|_| Error::new(ErrorCode::KdfParametersRejected, "invalid scrypt params"))?;
@@ -1110,34 +1056,10 @@ fn validate_pbkdf2_params(params: Pbkdf2Params, limits: &OpenLimits) -> Result<(
     Ok(())
 }
 
-#[allow(
-    clippy::unnecessary_wraps,
-    reason = "returns Result under --features fips"
-)]
-fn derive_pbkdf2_kek(passphrase: &[u8], salt: &[u8], iterations: u32) -> Result<KeyBytes> {
+fn derive_pbkdf2_kek(passphrase: &[u8], salt: &[u8], iterations: u32) -> KeyBytes {
     let mut kek = KeyBytes::new([0u8; 32]);
-    #[cfg(feature = "fips")]
-    {
-        let iters = std::num::NonZeroU32::new(iterations).ok_or_else(|| {
-            Error::new(
-                ErrorCode::KdfParametersRejected,
-                "PBKDF2 iterations must be > 0",
-            )
-        })?;
-        aws_lc_rs::pbkdf2::derive(
-            aws_lc_rs::pbkdf2::PBKDF2_HMAC_SHA256,
-            iters,
-            salt,
-            passphrase,
-            kek.expose_mut(),
-        );
-    }
-    #[cfg(not(feature = "fips"))]
-    {
-        pbkdf2::pbkdf2_hmac::<sha2::Sha256>(passphrase, salt, iterations, kek.expose_mut());
-    }
-    let _ = iterations;
-    Ok(kek)
+    pbkdf2::pbkdf2_hmac::<sha2::Sha256>(passphrase, salt, iterations, kek.expose_mut());
+    kek
 }
 
 // --- 0x0008 FIDO2 CTAP2 hmac-secret ---
@@ -1173,29 +1095,18 @@ fn wrap_fido2_slot(
     ikm.extend_from_slice(prf_out.expose());
 
     let pin_material: Option<(Argon2Params, [u8; 16])> = if let Some((pin_secret, params)) = pin {
-        #[cfg(feature = "fips")]
-        {
-            let _ = (pin_secret, params, limits);
+        if pin_secret.is_empty() {
             return Err(Error::new(
-                ErrorCode::KdfParametersRejected,
-                "FIDO2 Argon2id PIN factor is forbidden in FIPS mode",
+                ErrorCode::EmptyPassphrase,
+                "FIDO2 PIN must not be empty",
             ));
         }
-        #[cfg(not(feature = "fips"))]
-        {
-            if pin_secret.is_empty() {
-                return Err(Error::new(
-                    ErrorCode::EmptyPassphrase,
-                    "FIDO2 PIN must not be empty",
-                ));
-            }
-            validate_argon2_params(params, limits)?;
-            let _permit = limits.kdf_budget.acquire(ctx.cancel)?;
-            let pin_salt = ctx.random_16()?;
-            let pin_key = derive_argon2id_kek(pin_secret.expose(), &pin_salt, params)?;
-            ikm.extend_from_slice(pin_key.expose());
-            Some((params, pin_salt))
-        }
+        validate_argon2_params(params, limits)?;
+        let _permit = limits.kdf_budget.acquire(ctx.cancel)?;
+        let pin_salt = ctx.random_16()?;
+        let pin_key = derive_argon2id_kek(pin_secret.expose(), &pin_salt, params)?;
+        ikm.extend_from_slice(pin_key.expose());
+        Some((params, pin_salt))
     } else {
         None
     };
@@ -1258,27 +1169,17 @@ fn unwrap_fido2_slot(
     let pin_kdf = match pin_flag {
         0 => None,
         1 => {
-            #[cfg(feature = "fips")]
-            {
-                return Err(Error::new(
-                    ErrorCode::KdfParametersRejected,
-                    "FIDO2 Argon2id PIN factor is forbidden in FIPS mode",
-                ));
-            }
-            #[cfg(not(feature = "fips"))]
-            {
-                let m_kib = cur.read_u32()?;
-                let t_cost = cur.read_u32()?;
-                let p_cost = cur.read_u32()?;
-                let pin_salt = cur.read_exact(16)?;
-                let params = Argon2Params {
-                    m_kib,
-                    t_cost,
-                    p_cost,
-                };
-                validate_argon2_params(params, ctx.limits)?;
-                Some((params, pin_salt))
-            }
+            let m_kib = cur.read_u32()?;
+            let t_cost = cur.read_u32()?;
+            let p_cost = cur.read_u32()?;
+            let pin_salt = cur.read_exact(16)?;
+            let params = Argon2Params {
+                m_kib,
+                t_cost,
+                p_cost,
+            };
+            validate_argon2_params(params, ctx.limits)?;
+            Some((params, pin_salt))
         }
         _ => {
             return Err(Error::new(
@@ -1304,7 +1205,6 @@ fn unwrap_fido2_slot(
     let mut ikm = Zeroizing::new(Vec::with_capacity(64));
     ikm.extend_from_slice(prf_out.expose());
 
-    #[cfg(not(feature = "fips"))]
     if let Some((params, pin_salt)) = pin_kdf {
         let Some(pin_secret) = pin else {
             return Err(Error::new(
@@ -1322,8 +1222,6 @@ fn unwrap_fido2_slot(
         let pin_key = derive_argon2id_kek(pin_secret.expose(), pin_salt, params)?;
         ikm.extend_from_slice(pin_key.expose());
     }
-    #[cfg(feature = "fips")]
-    let _ = (pin_kdf, pin);
 
     let hkdf = Hkdf::<Sha256>::new(Some(ctx.file_id), &ikm);
     let mut slot_kek = KeyBytes::new([0u8; 32]);
@@ -1341,10 +1239,12 @@ fn wrap_recovery_slot(
     dek: &KeyBytes,
 ) -> Result<Vec<u8>> {
     let key_id = recovery_key.key_id();
-    let slot_kek = derive_recovery_kek(ctx.file_id, key_id, recovery_key)?;
+    let slot_salt = ctx.random_16()?;
+    let slot_kek = derive_recovery_kek(ctx.file_id, key_id, &slot_salt, recovery_key)?;
     let wrapped = ctx.wrap_with_kek(&slot_kek, SlotKind::RecoveryKeyV1, dek)?;
     let mut out = Vec::with_capacity(RECOVERY_SLOT_BODY_LEN);
     out.extend_from_slice(&key_id);
+    out.extend_from_slice(&slot_salt);
     out.extend_from_slice(&wrapped);
     Ok(out)
 }
@@ -1365,18 +1265,23 @@ fn unwrap_recovery_slot(
     if !bool::from(slot_key_id.ct_eq(&expected_key_id)) {
         return Ok(None);
     }
-    let slot_kek = derive_recovery_kek(ctx.file_id, expected_key_id, recovery_key)?;
-    ctx.unwrap_with_kek(&slot_kek, &slot_body[8..])
+    let slot_salt: &[u8; 16] = slot_body[8..24]
+        .try_into()
+        .map_err(|_| Error::new(ErrorCode::InvalidHeader, "invalid recovery key slot salt"))?;
+    let slot_kek = derive_recovery_kek(ctx.file_id, expected_key_id, slot_salt, recovery_key)?;
+    ctx.unwrap_with_kek(&slot_kek, &slot_body[24..])
 }
 
 fn derive_recovery_kek(
     file_id: &[u8; 16],
     key_id: [u8; 8],
+    slot_salt: &[u8; 16],
     recovery_key: &RecoveryKey,
 ) -> Result<KeyBytes> {
-    let mut salt = [0u8; 24];
+    let mut salt = [0u8; 40];
     salt[..16].copy_from_slice(file_id);
     salt[16..24].copy_from_slice(&key_id);
+    salt[24..40].copy_from_slice(slot_salt);
     let hkdf = Hkdf::<Sha256>::new(Some(&salt), recovery_key.expose_bytes());
     let mut kek = KeyBytes::new([0u8; 32]);
     hkdf.expand(RECOVERY_INFO, kek.expose_mut())

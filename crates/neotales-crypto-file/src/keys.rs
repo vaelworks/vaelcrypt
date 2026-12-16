@@ -1,19 +1,26 @@
 //! Opaque validated public recipients, private identities, key generation, and OpenSSH `DoS` guards.
 
-use std::{fmt, io::Read, str::FromStr, sync::Arc};
+use std::{
+    fmt,
+    io::Read,
+    str::FromStr,
+    sync::{Arc, OnceLock},
+};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ed25519_dalek::SigningKey;
+use hpke::{Deserializable, Kem as KemTrait, Serializable, kem::XWingRejectNonContrib};
 use neotales_age::{
     AgeError, AgeIdentity, AgeRecipient, ClientUi, Identity as AgeIdentityTrait, PluginIdentity,
     PluginRecipient, Recipient as AgeRecipientTrait, Stanza,
 };
 use neotales_x509::pem;
-use zeroize::Zeroizing;
+use sha2::{Digest, Sha256};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{
     error::{Error, ErrorCode, Result},
-    types::{Fingerprint, SecretBytes},
+    types::{Fingerprint, SecretBytes, read_secret_bounded},
 };
 
 /// Maximum size of an identity file read into memory (`1 MiB`).
@@ -115,6 +122,12 @@ impl FromStr for Recipient {
 
     fn from_str(s: &str) -> Result<Self> {
         Self::parse(s)
+    }
+}
+
+impl fmt::Display for Recipient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -301,6 +314,13 @@ impl Recipient {
 pub struct Identity {
     kind: RecipientKind,
     inner: IdentityInner,
+    xwing_cache: OnceLock<XWingKeyCache>,
+}
+
+#[derive(Zeroize, ZeroizeOnDrop)]
+struct XWingKeyCache {
+    sk_bytes: Zeroizing<[u8; 32]>,
+    pk_tag: [u8; 4],
 }
 
 #[derive(Clone)]
@@ -361,32 +381,21 @@ impl Identity {
     /// [`ErrorCode::PassphraseMissing`] if an encrypted OpenSSH key has no callback, or
     /// [`ErrorCode::InvalidInput`] on malformed key data.
     pub fn read(input: impl Read, prompt: Option<&PassphraseCallback>) -> Result<Vec<Self>> {
-        let mut raw = Zeroizing::new(Vec::new());
-        input
-            .take(MAX_IDENTITY_FILE_BYTES + 1)
-            .read_to_end(&mut raw)?;
-        if u64::try_from(raw.len()).unwrap_or(u64::MAX) > MAX_IDENTITY_FILE_BYTES {
-            return Err(Error::new(
-                ErrorCode::LimitExceeded,
-                "identity input exceeds 1 MiB limit",
-            ));
-        }
+        let raw = read_secret_bounded(
+            input,
+            usize::try_from(MAX_IDENTITY_FILE_BYTES).unwrap_or(usize::MAX),
+            "identity input exceeds 1 MiB limit",
+        )?;
 
         let trimmed = trim_ascii_start(&raw);
         if trimmed.starts_with(b"-----BEGIN ") {
-            let text = Zeroizing::new(
-                std::str::from_utf8(&raw)
-                    .map_err(|_| Error::new(ErrorCode::InvalidInput, "PEM identity is not UTF-8"))?
-                    .to_owned(),
-            );
-            return Ok(vec![Self::read_pem(&text, prompt)?]);
+            let text = std::str::from_utf8(&raw)
+                .map_err(|_| Error::new(ErrorCode::InvalidInput, "PEM identity is not UTF-8"))?;
+            return Ok(vec![Self::read_pem(text, prompt)?]);
         }
 
-        let text = Zeroizing::new(
-            std::str::from_utf8(&raw)
-                .map_err(|_| Error::new(ErrorCode::InvalidInput, "identity file is not UTF-8"))?
-                .to_owned(),
-        );
+        let text = std::str::from_utf8(&raw)
+            .map_err(|_| Error::new(ErrorCode::InvalidInput, "identity file is not UTF-8"))?;
         let mut identities = Vec::new();
         for raw_line in text.lines() {
             let line = raw_line.trim();
@@ -403,11 +412,54 @@ impl Identity {
         }
         if identities.is_empty() {
             return Err(Error::new(
-                ErrorCode::NoRecipients,
+                ErrorCode::InvalidInput,
                 "no identities found in input",
             ));
         }
         Ok(identities)
+    }
+
+    /// Extracts the unencrypted public [`Recipient`] embedded inside an OpenSSH private key
+    /// PEM without requiring the passphrase.
+    ///
+    /// Returns `Ok(None)` when `input` is not a PEM block (e.g., native `AGE-SECRET-KEY-*`
+    /// identities).
+    ///
+    /// **Security note:** When the OpenSSH key is passphrase-protected, the extracted public
+    /// key is unverified against the encrypted private scalar until unlocked with the
+    /// passphrase.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorCode::LimitExceeded`] if input exceeds 1 MiB,
+    /// [`ErrorCode::SshWorkFactorExceeded`] if OpenSSH bcrypt rounds exceed 64, or
+    /// [`ErrorCode::InvalidInput`] on malformed PEM/SSH data.
+    pub fn extract_unverified_ssh_public_key(input: impl Read) -> Result<Option<Recipient>> {
+        let raw = read_secret_bounded(
+            input,
+            usize::try_from(MAX_IDENTITY_FILE_BYTES).unwrap_or(usize::MAX),
+            "identity input exceeds 1 MiB limit",
+        )?;
+
+        let trimmed = trim_ascii_start(&raw);
+        if !trimmed.starts_with(b"-----BEGIN ") {
+            return Ok(None);
+        }
+        let text = std::str::from_utf8(&raw)
+            .map_err(|_| Error::new(ErrorCode::InvalidInput, "PEM identity is not UTF-8"))?;
+        if text.contains(OPENSSH_PEM_LABEL) {
+            enforce_openssh_bcrypt_bound(text)?;
+        }
+        match AgeIdentity::from_ssh_private_key(text) {
+            Ok(age_id) => {
+                let pub_text = age_id.recipient()?.to_public_key()?;
+                Ok(Some(Recipient::parse(&pub_text)?))
+            }
+            Err(AgeError::PassphraseMissing { public_key }) => {
+                Ok(Some(Recipient::parse(&public_key)?))
+            }
+            Err(err) => Err(err.into()),
+        }
     }
 
     fn parse_text_line(line: &str) -> Result<Self> {
@@ -416,6 +468,7 @@ impl Identity {
             return Ok(Self {
                 kind,
                 inner: IdentityInner::Native(age_id),
+                xwing_cache: OnceLock::new(),
             });
         }
         if let Ok((name, _)) = neotales_age::parse_plugin_identity(line) {
@@ -428,6 +481,7 @@ impl Identity {
             return Ok(Self {
                 kind,
                 inner: IdentityInner::Plugin(plugin),
+                xwing_cache: OnceLock::new(),
             });
         }
         Err(Error::new(
@@ -446,14 +500,14 @@ impl Identity {
                 Ok(Self {
                     kind,
                     inner: IdentityInner::Native(age_id),
+                    xwing_cache: OnceLock::new(),
                 })
             }
             Err(AgeError::PassphraseMissing { public_key }) => {
                 let Some(cb) = prompt else {
-                    return Err(Error::with_detail(
+                    return Err(Error::new(
                         ErrorCode::PassphraseMissing,
                         "SSH private key requires a passphrase",
-                        public_key,
                     ));
                 };
                 let rec = Recipient::parse(&public_key)?;
@@ -471,6 +525,7 @@ impl Identity {
                 Ok(Self {
                     kind,
                     inner: IdentityInner::Native(age_id),
+                    xwing_cache: OnceLock::new(),
                 })
             }
             Err(err) => Err(err.into()),
@@ -490,6 +545,7 @@ impl Identity {
         Ok(Self {
             kind,
             inner: IdentityInner::Native(age_id),
+            xwing_cache: OnceLock::new(),
         })
     }
 
@@ -524,7 +580,10 @@ impl Identity {
         }
     }
 
-    pub(crate) fn xwing_private_key_bytes(&self) -> Result<Zeroizing<[u8; 32]>> {
+    pub(crate) fn xwing_unwrap_material(&self) -> Result<(&[u8; 32], &[u8; 4])> {
+        if let Some(cached) = self.xwing_cache.get() {
+            return Ok((&cached.sk_bytes, &cached.pk_tag));
+        }
         match &self.inner {
             IdentityInner::Native(age_id) if self.kind == RecipientKind::AgeMlKem768X25519 => {
                 let encoded = Zeroizing::new(age_id.to_private_key()?);
@@ -533,7 +592,21 @@ impl Identity {
                 let arr: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
                     Error::new(ErrorCode::InvalidInput, "invalid XWing private key length")
                 })?;
-                Ok(Zeroizing::new(arr))
+                let sk_bytes = Zeroizing::new(arr);
+                let sk = <XWingRejectNonContrib as KemTrait>::PrivateKey::from_bytes(&*sk_bytes)
+                    .map_err(|_| {
+                        Error::new(ErrorCode::InvalidInput, "invalid XWing private key")
+                    })?;
+                let pk = XWingRejectNonContrib::sk_to_pk(&sk);
+                let pk_bytes = pk.to_bytes();
+                let digest = Sha256::digest(pk_bytes.as_slice());
+                let mut pk_tag = [0u8; 4];
+                pk_tag.copy_from_slice(&digest[..4]);
+                let _ = self.xwing_cache.set(XWingKeyCache { sk_bytes, pk_tag });
+                let cached = self.xwing_cache.get().ok_or_else(|| {
+                    Error::new(ErrorCode::CryptoFailure, "failed to cache XWing key")
+                })?;
+                Ok((&cached.sk_bytes, &cached.pk_tag))
             }
             _ => Err(Error::new(
                 ErrorCode::InvalidInput,
@@ -833,6 +906,19 @@ fn write_ssh_string(buf: &mut Vec<u8>, data: &[u8]) {
     let len = u32::try_from(data.len()).unwrap_or(u32::MAX);
     buf.extend_from_slice(&len.to_be_bytes());
     buf.extend_from_slice(data);
+}
+
+/// Extracts the embedded unencrypted public [`Recipient`] from an OpenSSH private key PEM
+/// without requiring the passphrase.
+///
+/// Convenience wrapper for [`Identity::extract_unverified_ssh_public_key`].
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::LimitExceeded`], [`ErrorCode::SshWorkFactorExceeded`], or
+/// [`ErrorCode::InvalidInput`] on oversized or malformed input.
+pub fn extract_unverified_ssh_public_key(input: impl Read) -> Result<Option<Recipient>> {
+    Identity::extract_unverified_ssh_public_key(input)
 }
 
 fn trim_ascii_start(mut bytes: &[u8]) -> &[u8] {
