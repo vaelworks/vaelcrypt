@@ -1,7 +1,7 @@
 //! Standard `.age` v1 / PQ compatibility layer via `neotales-age 0.1.0` and streaming
 //! `.vcrypt` v1 -> `.age` export.
 
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use neotales_age::{
@@ -146,84 +146,127 @@ impl<W: Write> Write for ArmorWriter<W> {
     }
 }
 
+/// Growable secret plaintext buffer that explicitly zeroizes old allocations before freeing,
+/// preventing `Vec::realloc` from discarding unzeroized secret bytes.
+struct ZeroizingWriteBuf {
+    inner: Zeroizing<Vec<u8>>,
+    max_bytes: usize,
+}
+
+impl ZeroizingWriteBuf {
+    fn with_capacity(cap: usize, max_bytes: usize) -> Self {
+        Self {
+            inner: Zeroizing::new(Vec::with_capacity(cap.min(max_bytes))),
+            max_bytes,
+        }
+    }
+}
+
+impl Write for ZeroizingWriteBuf {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let needed = self.inner.len().checked_add(data.len()).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "buffered plaintext size overflow",
+            )
+        })?;
+        if needed > self.max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "buffered plaintext exceeds OpenLimits::max_payload_bytes",
+            ));
+        }
+        if needed > self.inner.capacity() {
+            let new_cap = needed
+                .max(self.inner.capacity().saturating_mul(2))
+                .max(64 * 1024)
+                .min(self.max_bytes);
+            let mut next = Zeroizing::new(Vec::with_capacity(new_cap));
+            next.extend_from_slice(&self.inner);
+            self.inner.zeroize();
+            self.inner = next;
+        }
+        self.inner.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 enum AgeTargetPlan {
     Native(Vec<AgeRecipient>),
     Dynamic(Vec<Box<dyn neotales_age::Recipient>>),
 }
 
 fn prepare_age_targets(targets: &[SealTarget<'_>]) -> Result<(AgeTargetPlan, bool)> {
-    #[cfg(feature = "fips")]
-    {
-        let _ = targets;
+    if targets.is_empty() {
         return Err(Error::new(
-            ErrorCode::UnsupportedFormat,
-            "standard .age format uses ChaCha20-Poly1305 which is forbidden in FIPS mode",
+            ErrorCode::NoRecipients,
+            "at least one recipient or passphrase is required",
         ));
     }
-    #[cfg(not(feature = "fips"))]
-    {
-        if targets.is_empty() {
-            return Err(Error::new(
-                ErrorCode::NoRecipients,
-                "at least one recipient or passphrase is required",
-            ));
-        }
 
-        let mut has_passphrase = false;
-        let mut has_plugin = false;
-        let mut native = Vec::new();
-        let mut dynamic = Vec::new();
+    let mut has_passphrase = false;
+    let mut has_plugin = false;
+    let mut native = Vec::new();
+    let mut dynamic = Vec::new();
 
-        for target in targets {
-            match target {
-                SealTarget::Recipient(rec) => {
-                    if let Some(age_rec) = rec.as_native() {
-                        native.push(age_rec.clone());
-                    } else {
-                        has_plugin = true;
-                    }
-                    dynamic.push(rec.to_boxed_age_recipient());
+    for target in targets {
+        match target {
+            SealTarget::Recipient(rec) => {
+                if let Some(age_rec) = rec.as_native() {
+                    native.push(age_rec.clone());
+                } else {
+                    has_plugin = true;
                 }
-                SealTarget::Passphrase { passphrase, kdf } => {
-                    has_passphrase = true;
-                    let pass_str = passphrase.as_str()?;
-                    if pass_str.is_empty() {
-                        return Err(Error::new(
-                            ErrorCode::EmptyPassphrase,
-                            "passphrase must not be empty",
-                        ));
-                    }
-                    let wf = match kdf {
-                        PassphraseKdf::Scrypt(params) => u32::from(params.log_n),
-                        PassphraseKdf::Argon2id(_) | PassphraseKdf::Pbkdf2Sha256(_) => 18,
-                    };
-                    let rec = AgeRecipient::from_passphrase(pass_str, wf)?;
-                    dynamic.push(Box::new(rec.clone()));
-                    native.push(rec);
-                }
-                SealTarget::Fido2HmacSecret { .. }
-                | SealTarget::RecoveryKey(_)
-                | SealTarget::Custom(_) => {
+                dynamic.push(rec.to_boxed_age_recipient());
+            }
+            SealTarget::Passphrase { passphrase, kdf } => {
+                has_passphrase = true;
+                let pass_str = passphrase.as_str()?;
+                if pass_str.is_empty() {
                     return Err(Error::new(
-                        ErrorCode::UnsupportedFormat,
-                        "standard .age format does not support FIDO2, recovery, or custom slots",
+                        ErrorCode::EmptyPassphrase,
+                        "passphrase must not be empty",
                     ));
                 }
+                let wf = match kdf {
+                    PassphraseKdf::Scrypt(params) => u32::from(params.log_n),
+                    PassphraseKdf::Argon2id(_) | PassphraseKdf::Pbkdf2Sha256(_) => {
+                        return Err(Error::new(
+                            ErrorCode::UnsupportedFormat,
+                            "standard .age passphrase wrapping supports only scrypt; use .vcrypt v1 for Argon2id or PBKDF2",
+                        ));
+                    }
+                };
+                let rec = AgeRecipient::from_passphrase(pass_str, wf)?;
+                dynamic.push(Box::new(rec.clone()));
+                native.push(rec);
+            }
+            SealTarget::Fido2HmacSecret { .. }
+            | SealTarget::RecoveryKey(_)
+            | SealTarget::Custom(_) => {
+                return Err(Error::new(
+                    ErrorCode::UnsupportedFormat,
+                    "standard .age format does not support FIDO2, recovery, or custom slots",
+                ));
             }
         }
+    }
 
-        if has_passphrase && targets.len() > 1 {
-            return Err(Error::new(
-                ErrorCode::InvalidInput,
-                "age passphrase recipient cannot be mixed with other recipients",
-            ));
-        }
-        if has_plugin {
-            Ok((AgeTargetPlan::Dynamic(dynamic), has_passphrase))
-        } else {
-            AgeRecipient::validate_labels(&native)?;
-            Ok((AgeTargetPlan::Native(native), has_passphrase))
-        }
+    if has_passphrase && targets.len() > 1 {
+        return Err(Error::new(
+            ErrorCode::InvalidInput,
+            "age passphrase recipient cannot be mixed with other recipients",
+        ));
+    }
+    if has_plugin {
+        Ok((AgeTargetPlan::Dynamic(dynamic), has_passphrase))
+    } else {
+        AgeRecipient::validate_labels(&native)?;
+        Ok((AgeTargetPlan::Native(native), has_passphrase))
     }
 }
 
@@ -273,9 +316,13 @@ pub(crate) fn seal_age_stream<R: Read, W: Write>(
         }
         AgeTargetPlan::Dynamic(recipients) => {
             // Plugin recipients only expose buffered `encrypt_with_recipients` in neotales-age 0.1.0.
-            let mut plaintext = Zeroizing::new(Vec::new());
-            copy_with_progress(&mut input, &mut *plaintext, opts.cancel, &mut opts.progress)?;
-            let binary = AgeFile::encrypt_with_recipients(&plaintext, &recipients)?;
+            let initial_cap = opts
+                .known_total_bytes
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(STREAM_BUF_LEN);
+            let mut plaintext = ZeroizingWriteBuf::with_capacity(initial_cap, usize::MAX);
+            copy_with_progress(&mut input, &mut plaintext, opts.cancel, &mut opts.progress)?;
+            let binary = AgeFile::encrypt_with_recipients(&plaintext.inner, &recipients)?;
             if opts.armor {
                 let armored = AgeArmor::encode(&binary);
                 output.write_all(armored.as_bytes())?;
@@ -307,11 +354,12 @@ pub(crate) fn inspect_age_stream<R: Read>(
     let age_opts = to_age_read_options(limits);
 
     let header_bytes = if armored {
-        let mut armor_reader = AgeArmorReader::new_with_options(input, age_opts)?;
-        read_age_header_prefix(&mut armor_reader, limits.max_header_bytes)?
+        let armor_reader = AgeArmorReader::new_with_options(input, age_opts)?;
+        let mut buf_reader = BufReader::new(armor_reader);
+        read_age_header_prefix(&mut buf_reader, limits.max_header_bytes)?
     } else {
-        let mut reader = input;
-        read_age_header_prefix(&mut reader, limits.max_header_bytes)?
+        let mut buf_reader = BufReader::new(input);
+        read_age_header_prefix(&mut buf_reader, limits.max_header_bytes)?
     };
 
     let inspected = AgeFile::inspect_with_options(&header_bytes, age_opts)?;
@@ -335,117 +383,104 @@ pub(crate) fn open_age_stream<R: Read, W: Write>(
     credentials: &[UnlockCredential<'_>],
     mut opts: AgeOpenInputs<'_, '_>,
 ) -> Result<OpenReport> {
-    #[cfg(feature = "fips")]
-    {
-        let _ = (input, output, credentials, opts);
+    if let Some(cb) = &mut opts.progress {
+        cb(ProgressEvent::Preparing);
+    }
+    if let Some(flag) = opts.cancel {
+        flag.check()?;
+    }
+    opts.limits.validate()?;
+
+    let age_opts = to_age_read_options(opts.limits);
+
+    // Read bounded header prefix first so we can enforce PQC policy & inspect before unlock,
+    // then replay prefix + remaining stream via PrefixedReader.
+    let mut buf_input = BufReader::new(input);
+    let (header_bytes, replay_prefix) = probe_age_header_for_open(
+        &mut buf_input,
+        opts.armored,
+        opts.limits.max_header_bytes,
+        age_opts,
+    )?;
+
+    let inspected = AgeFile::inspect_with_options(&header_bytes, age_opts)?;
+    let (assessment, classical_kinds, _) = map_age_inspection(&inspected);
+    let pqc_advisory = evaluate_open_policy(opts.pqc, assessment, &classical_kinds)?;
+
+    if credentials.is_empty() {
         return Err(Error::new(
-            ErrorCode::UnsupportedFormat,
-            "standard .age format uses ChaCha20-Poly1305 which is forbidden in FIPS mode",
+            ErrorCode::NoMatchingCredential,
+            "no unlock credentials supplied",
         ));
     }
-    #[cfg(not(feature = "fips"))]
-    {
-        if let Some(cb) = &mut opts.progress {
-            cb(ProgressEvent::Preparing);
-        }
-        if let Some(flag) = opts.cancel {
-            flag.check()?;
-        }
-        opts.limits.validate()?;
 
-        let age_opts = to_age_read_options(opts.limits);
+    let plan = collect_age_identities(credentials, opts.limits)?;
 
-        // Read bounded header prefix first so we can enforce PQC policy & inspect before unlock,
-        // then replay prefix + remaining stream via PrefixedReader.
-        let mut buf_input = BufReader::new(input);
-        let (header_bytes, replay_prefix) = probe_age_header_for_open(
-            &mut buf_input,
-            opts.armored,
-            opts.limits.max_header_bytes,
-            age_opts,
-        )?;
-
-        let inspected = AgeFile::inspect_with_options(&header_bytes, age_opts)?;
-        let (assessment, classical_kinds, _) = map_age_inspection(&inspected);
-        let pqc_advisory = evaluate_open_policy(opts.pqc, assessment, &classical_kinds)?;
-
-        if credentials.is_empty() {
-            return Err(Error::new(
-                ErrorCode::NoMatchingCredential,
-                "no unlock credentials supplied",
-            ));
-        }
-
-        let plan = collect_age_identities(credentials, opts.limits)?;
-
-        if let Some(cb) = &mut opts.progress {
-            cb(ProgressEvent::Unlocking);
-        }
-        if let Some(total) = opts.known_ciphertext_bytes
-            && let Some(cb) = &mut opts.progress
-        {
-            cb(ProgressEvent::TotalBytes(total));
-        }
-
-        let replayed = PrefixedReader::new(replay_prefix, buf_input);
-        match plan {
-            AgeIdentityPlan::Dynamic(dynamic_ids) => {
-                let mut raw_bytes = Vec::new();
-                let max_total = age_opts
-                    .max_header_bytes
-                    .saturating_add(age_opts.max_payload_bytes);
-                if opts.armored {
-                    let mut armor_reader = AgeArmorReader::new_with_options(replayed, age_opts)?;
-                    read_bounded(&mut armor_reader, &mut raw_bytes, max_total)?;
-                } else {
-                    read_bounded(
-                        &mut PrefixedReader::new(Vec::new(), replayed),
-                        &mut raw_bytes,
-                        max_total,
-                    )?;
-                }
-                let plaintext =
-                    Zeroizing::new(AgeFile::decrypt_with_identities(&raw_bytes, &dynamic_ids)?);
-                output.write_all(&plaintext)?;
-                output.flush()?;
-                if !plaintext.is_empty()
-                    && let Some(cb) = &mut opts.progress
-                {
-                    cb(ProgressEvent::Bytes(
-                        u64::try_from(plaintext.len()).unwrap_or(u64::MAX),
-                    ));
-                }
-            }
-            AgeIdentityPlan::Native(native_ids) => {
-                if opts.armored {
-                    let armor_reader = AgeArmorReader::new_with_options(replayed, age_opts)?;
-                    let mut dec =
-                        AgeDecryptReader::new_with_options(armor_reader, &native_ids, age_opts)?;
-                    copy_with_progress(&mut dec, &mut output, opts.cancel, &mut opts.progress)?;
-                } else {
-                    let mut dec =
-                        AgeDecryptReader::new_with_options(replayed, &native_ids, age_opts)?;
-                    copy_with_progress(&mut dec, &mut output, opts.cancel, &mut opts.progress)?;
-                }
-                output.flush()?;
-            }
-        }
-
-        if let Some(cb) = &mut opts.progress {
-            cb(ProgressEvent::Finalizing);
-        }
-
-        Ok(OpenReport {
-            format: ContainerFormat::Age,
-            cipher: None,
-            chunk_size_bytes: Some(65_536),
-            public_metadata: None,
-            pqc: pqc_advisory,
-        })
+    if let Some(cb) = &mut opts.progress {
+        cb(ProgressEvent::Unlocking);
     }
+    if let Some(total) = opts.known_ciphertext_bytes
+        && let Some(cb) = &mut opts.progress
+    {
+        cb(ProgressEvent::TotalBytes(total));
+    }
+
+    let replayed = PrefixedReader::new(replay_prefix, buf_input);
+    match plan {
+        AgeIdentityPlan::Dynamic(dynamic_ids) => {
+            let mut raw_bytes = Vec::new();
+            let max_total = age_opts
+                .max_header_bytes
+                .saturating_add(age_opts.max_payload_bytes);
+            if opts.armored {
+                let mut armor_reader = AgeArmorReader::new_with_options(replayed, age_opts)?;
+                read_bounded(&mut armor_reader, &mut raw_bytes, max_total)?;
+            } else {
+                read_bounded(
+                    &mut PrefixedReader::new(Vec::new(), replayed),
+                    &mut raw_bytes,
+                    max_total,
+                )?;
+            }
+            let plaintext =
+                Zeroizing::new(AgeFile::decrypt_with_identities(&raw_bytes, &dynamic_ids)?);
+            output.write_all(&plaintext)?;
+            output.flush()?;
+            if !plaintext.is_empty()
+                && let Some(cb) = &mut opts.progress
+            {
+                cb(ProgressEvent::Bytes(
+                    u64::try_from(plaintext.len()).unwrap_or(u64::MAX),
+                ));
+            }
+        }
+        AgeIdentityPlan::Native(native_ids) => {
+            if opts.armored {
+                let armor_reader = AgeArmorReader::new_with_options(replayed, age_opts)?;
+                let mut dec =
+                    AgeDecryptReader::new_with_options(armor_reader, &native_ids, age_opts)?;
+                copy_with_progress(&mut dec, &mut output, opts.cancel, &mut opts.progress)?;
+            } else {
+                let mut dec = AgeDecryptReader::new_with_options(replayed, &native_ids, age_opts)?;
+                copy_with_progress(&mut dec, &mut output, opts.cancel, &mut opts.progress)?;
+            }
+            output.flush()?;
+        }
+    }
+
+    if let Some(cb) = &mut opts.progress {
+        cb(ProgressEvent::Finalizing);
+    }
+
+    Ok(OpenReport {
+        format: ContainerFormat::Age,
+        cipher: None,
+        chunk_size_bytes: Some(65_536),
+        public_metadata: None,
+        pqc: pqc_advisory,
+    })
 }
 
-#[cfg(not(feature = "fips"))]
 fn probe_age_header_for_open<R: Read>(
     buf_input: &mut BufReader<R>,
     armored: bool,
@@ -469,25 +504,25 @@ fn probe_age_header_for_open<R: Read>(
         if raw_prefix.len() >= max_probe {
             break;
         }
-        let mut probe_reader = AgeArmorReader::new_with_options(raw_prefix.as_slice(), age_opts)?;
-        if let Ok(hdr) = read_age_header_prefix(&mut probe_reader, max_header_bytes)
+        let probe_reader = AgeArmorReader::new_with_options(raw_prefix.as_slice(), age_opts)?;
+        let mut buf_probe = BufReader::new(probe_reader);
+        if let Ok(hdr) = read_age_header_prefix(&mut buf_probe, max_header_bytes)
             && !hdr.is_empty()
         {
             break;
         }
     }
-    let mut armor_probe = AgeArmorReader::new_with_options(raw_prefix.as_slice(), age_opts)?;
-    let hdr = read_age_header_prefix(&mut armor_probe, max_header_bytes)?;
+    let armor_probe = AgeArmorReader::new_with_options(raw_prefix.as_slice(), age_opts)?;
+    let mut buf_probe = BufReader::new(armor_probe);
+    let hdr = read_age_header_prefix(&mut buf_probe, max_header_bytes)?;
     Ok((hdr, raw_prefix))
 }
 
-#[cfg(not(feature = "fips"))]
 enum AgeIdentityPlan {
     Native(Vec<AgeIdentity>),
     Dynamic(Vec<Box<dyn neotales_age::Identity>>),
 }
 
-#[cfg(not(feature = "fips"))]
 fn collect_age_identities(
     credentials: &[UnlockCredential<'_>],
     limits: &OpenLimits,
@@ -545,69 +580,64 @@ pub(crate) fn export_vcrypt_to_age_stream<R: Read, W: Write>(
     export_targets: &[SealTarget<'_>],
     mut opts: ExportToAgeOptions<'_>,
 ) -> Result<SealReport> {
-    #[cfg(feature = "fips")]
-    {
-        let _ = (input, output, unlock_credentials, export_targets, opts);
-        return Err(Error::new(
-            ErrorCode::UnsupportedFormat,
-            "exporting to standard .age is forbidden in FIPS mode",
-        ));
-    }
-    #[cfg(not(feature = "fips"))]
-    {
-        let warning = evaluate_seal_policy(
-            opts.pqc,
-            export_targets
-                .iter()
-                .filter_map(SealTarget::classical_kind_label),
-        )?;
-        let (plan, _) = prepare_age_targets(export_targets)?;
+    let warning = evaluate_seal_policy(
+        opts.pqc,
+        export_targets
+            .iter()
+            .filter_map(SealTarget::classical_kind_label),
+    )?;
+    let (plan, _) = prepare_age_targets(export_targets)?;
 
-        let open_inputs = OpenInputs {
-            limits: &opts.decrypt.limits,
-            pqc: opts.decrypt.pqc,
-            known_ciphertext_bytes: opts.decrypt.known_ciphertext_bytes,
-            cancel: opts.decrypt.cancel,
-            progress: opts.decrypt.progress.take(),
-        };
+    let max_payload = usize::try_from(opts.decrypt.limits.max_payload_bytes).unwrap_or(usize::MAX);
+    let initial_cap = opts
+        .decrypt
+        .known_ciphertext_bytes
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(STREAM_BUF_LEN);
+    let open_inputs = OpenInputs {
+        limits: &opts.decrypt.limits,
+        pqc: opts.decrypt.pqc,
+        known_ciphertext_bytes: opts.decrypt.known_ciphertext_bytes,
+        cancel: opts.decrypt.cancel,
+        progress: opts.decrypt.progress.take(),
+    };
 
-        match plan {
-            AgeTargetPlan::Native(recipients) => {
-                if opts.armor {
-                    let armor_writer = ArmorWriter::new(output);
-                    let mut age_writer = AgeEncryptWriter::new(armor_writer, &recipients)?;
-                    open_vcrypt_stream(input, &mut age_writer, unlock_credentials, open_inputs)?;
-                    let armor_writer = age_writer.finish_and_get()?;
-                    let mut inner = armor_writer.finish()?;
-                    inner.flush()?;
-                } else {
-                    let mut age_writer = AgeEncryptWriter::new(output, &recipients)?;
-                    open_vcrypt_stream(input, &mut age_writer, unlock_credentials, open_inputs)?;
-                    let mut inner = age_writer.finish_and_get()?;
-                    inner.flush()?;
-                }
-            }
-            AgeTargetPlan::Dynamic(recipients) => {
-                let mut plaintext = Zeroizing::new(Vec::new());
-                open_vcrypt_stream(input, &mut *plaintext, unlock_credentials, open_inputs)?;
-                let binary = AgeFile::encrypt_with_recipients(&plaintext, &recipients)?;
-                if opts.armor {
-                    let armored = AgeArmor::encode(&binary);
-                    output.write_all(armored.as_bytes())?;
-                } else {
-                    output.write_all(&binary)?;
-                }
-                output.flush()?;
+    match plan {
+        AgeTargetPlan::Native(recipients) => {
+            if opts.armor {
+                let armor_writer = ArmorWriter::new(output);
+                let mut age_writer = AgeEncryptWriter::new(armor_writer, &recipients)?;
+                open_vcrypt_stream(input, &mut age_writer, unlock_credentials, open_inputs)?;
+                let armor_writer = age_writer.finish_and_get()?;
+                let mut inner = armor_writer.finish()?;
+                inner.flush()?;
+            } else {
+                let mut age_writer = AgeEncryptWriter::new(output, &recipients)?;
+                open_vcrypt_stream(input, &mut age_writer, unlock_credentials, open_inputs)?;
+                let mut inner = age_writer.finish_and_get()?;
+                inner.flush()?;
             }
         }
-
-        Ok(SealReport {
-            format: ContainerFormat::Age,
-            cipher: None,
-            chunk_size_bytes: None,
-            classical_warning: warning,
-        })
+        AgeTargetPlan::Dynamic(recipients) => {
+            let mut plaintext = ZeroizingWriteBuf::with_capacity(initial_cap, max_payload);
+            open_vcrypt_stream(input, &mut plaintext, unlock_credentials, open_inputs)?;
+            let binary = AgeFile::encrypt_with_recipients(&plaintext.inner, &recipients)?;
+            if opts.armor {
+                let armored = AgeArmor::encode(&binary);
+                output.write_all(armored.as_bytes())?;
+            } else {
+                output.write_all(&binary)?;
+            }
+            output.flush()?;
+        }
     }
+
+    Ok(SealReport {
+        format: ContainerFormat::Age,
+        cipher: None,
+        chunk_size_bytes: None,
+        classical_warning: warning,
+    })
 }
 
 fn to_age_read_options(limits: &OpenLimits) -> AgeReadOptions {
@@ -669,43 +699,46 @@ fn map_age_inspection(
     (assessment, classical_kinds, slots)
 }
 
-fn read_age_header_prefix<R: Read>(input: &mut R, max_header_bytes: usize) -> Result<Vec<u8>> {
+fn read_age_header_prefix<R: BufRead>(input: &mut R, max_header_bytes: usize) -> Result<Vec<u8>> {
     let mut header = Vec::with_capacity(512);
-    let mut byte = [0u8; 1];
     let mut line_start = 0usize;
 
     loop {
-        match input.read(&mut byte) {
-            Ok(0) => {
+        let avail = match input.fill_buf() {
+            Ok([]) => {
                 return Err(Error::new(
                     ErrorCode::Truncated,
                     "truncated .age header before footer",
                 ));
             }
-            Ok(_) => {
-                if header.len() >= max_header_bytes {
-                    return Err(Error::new(
-                        ErrorCode::HeaderTooLarge,
-                        ".age header exceeds OpenLimits::max_header_bytes",
-                    ));
-                }
-                header.push(byte[0]);
-                if byte[0] == b'\n' {
-                    let line = &header[line_start..header.len() - 1];
-                    if line_start == 0 && !header.starts_with(AGE_VERSION_LINE) {
-                        return Err(Error::new(
-                            ErrorCode::InvalidHeader,
-                            "invalid .age version line",
-                        ));
-                    }
-                    if line.starts_with(b"--- ") {
-                        return Ok(header);
-                    }
-                    line_start = header.len();
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Ok(buf) => buf,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(err.into()),
+        };
+
+        let newline_pos = avail.iter().position(|&b| b == b'\n');
+        let take = newline_pos.map_or(avail.len(), |p| p + 1);
+        if header.len().saturating_add(take) > max_header_bytes {
+            return Err(Error::new(
+                ErrorCode::HeaderTooLarge,
+                ".age header exceeds OpenLimits::max_header_bytes",
+            ));
+        }
+        header.extend_from_slice(&avail[..take]);
+        input.consume(take);
+
+        if newline_pos.is_some() {
+            let line = &header[line_start..header.len() - 1];
+            if line_start == 0 && !header.starts_with(AGE_VERSION_LINE) {
+                return Err(Error::new(
+                    ErrorCode::InvalidHeader,
+                    "invalid .age version line",
+                ));
+            }
+            if line.starts_with(b"--- ") {
+                return Ok(header);
+            }
+            line_start = header.len();
         }
     }
 }
@@ -738,7 +771,6 @@ fn copy_with_progress<R: Read, W: Write>(
     Ok(())
 }
 
-#[cfg(not(feature = "fips"))]
 fn read_bounded<R: Read>(input: &mut R, out: &mut Vec<u8>, max_bytes: usize) -> Result<()> {
     let mut buf = vec![0u8; STREAM_BUF_LEN];
     loop {

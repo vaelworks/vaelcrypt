@@ -40,7 +40,7 @@ pub use cipher::{CipherId, CipherPreference, resolve_seal_cipher};
 pub use error::{Error, ErrorCode, Result};
 pub use keys::{
     GeneratedKey, Identity, KeyGenKind, MAX_SSH_BCRYPT_ROUNDS, PassphraseCallback, Recipient,
-    RecipientKind, generate_key,
+    RecipientKind, extract_unverified_ssh_public_key, generate_key,
 };
 pub use pqc::{ClassicalWarning, PqcAdvisory, PqcAssessment, PqcEnforcement, PqcPolicy};
 pub use slots::{
@@ -68,6 +68,7 @@ pub const fn crate_version() -> &'static str {
 /// Container wire format produced by [`seal_stream`] or detected by [`open_stream`] /
 /// [`inspect_stream`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum ContainerFormat {
     /// Native greenfield `.vcrypt` v1 chunked 256-bit DEK format (default).
     #[default]
@@ -91,6 +92,8 @@ pub struct EncryptOptions<'a> {
     pub public_metadata: Option<PublicMetadata<'a>>,
     /// Post-quantum enforcement and warning policy.
     pub pqc: PqcPolicy,
+    /// Optional resource and KDF limits (uses [`OpenLimits::default`] when `None`).
+    pub limits: Option<&'a OpenLimits>,
     /// Optional known plaintext byte length for progress reporting and parallel thresholding.
     pub known_total_bytes: Option<u64>,
     /// Optional cooperative cancellation flag checked between chunks/slots.
@@ -108,6 +111,7 @@ impl Default for EncryptOptions<'_> {
             chunk_size_bytes: DEFAULT_CHUNK_SIZE_BYTES,
             public_metadata: None,
             pqc: PqcPolicy::default(),
+            limits: None,
             known_total_bytes: None,
             cancel: None,
             progress: None,
@@ -124,6 +128,7 @@ impl std::fmt::Debug for EncryptOptions<'_> {
             .field("chunk_size_bytes", &self.chunk_size_bytes)
             .field("public_metadata", &self.public_metadata)
             .field("pqc", &self.pqc)
+            .field("has_limits", &self.limits.is_some())
             .field("known_total_bytes", &self.known_total_bytes)
             .field("has_cancel", &self.cancel.is_some())
             .field("has_progress", &self.progress.is_some())
@@ -181,6 +186,7 @@ impl std::fmt::Debug for ExportToAgeOptions<'_> {
 
 /// Outcome returned by [`seal_stream`] and [`export_to_age_stream`].
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct SealReport {
     /// Container format written.
     pub format: ContainerFormat,
@@ -194,6 +200,7 @@ pub struct SealReport {
 
 /// Outcome returned by [`open_stream`].
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct OpenReport {
     /// Auto-detected container format opened.
     pub format: ContainerFormat,
@@ -209,6 +216,7 @@ pub struct OpenReport {
 
 /// Non-secret summary of a single key slot or `.age` stanza returned by [`inspect_stream`].
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct SlotSummary {
     /// Slot kind or mapped stanza kind.
     pub slot_kind: SlotKind,
@@ -229,6 +237,7 @@ pub struct SlotSummary {
 /// **Security note:** Header fields and slot summaries returned by `inspect_stream` are
 /// unauthenticated until a credential unlocks the container in [`open_stream`].
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct HeaderInspection {
     /// Detected container format.
     pub format: ContainerFormat,
@@ -279,6 +288,7 @@ pub fn seal_stream<R: Read, W: Write>(
                     chunk_size_bytes: opts.chunk_size_bytes,
                     public_metadata: opts.public_metadata,
                     pqc: opts.pqc,
+                    limits: opts.limits,
                     known_total_bytes: opts.known_total_bytes,
                     cancel: opts.cancel,
                     progress: opts.progress,
@@ -310,10 +320,21 @@ pub fn seal_stream<R: Read, W: Write>(
 
 /// Auto-detects `.vcrypt` v1, binary `.age`, or armored `.age` and decrypts `input` to `output`.
 ///
+/// # Streaming Semantics
+///
+/// To maintain bounded memory on arbitrarily large streams, `open_stream` writes
+/// AEAD-authenticated plaintext chunks incrementally to `output` as batches complete.
+/// Every emitted chunk is already authenticated against the container header and chunk index,
+/// and any mid-batch framing/truncation error fails before emitting that batch; however, if a
+/// stream spanning multiple batches is truncated or corrupted at a later batch, prefix
+/// chunks from earlier authenticated batches will already have been written to `output`.
+/// File-based callers requiring all-or-nothing durability should stage output into a
+/// private temporary file and discard it on error (as `vaelcrypt::decrypt_file` does).
+///
 /// # Errors
 ///
 /// Returns [`ErrorCode::UnsupportedFormat`] for unknown formats, [`ErrorCode::PqcPolicyRejected`]
-/// under [`PqcEnforcement::StrictAll`] on classical-only inputs, [`ErrorCode::KeyCommitmentMismatch`]
+/// under [`PqcEnforcement::StrictAll`] on non-post-quantum inputs, [`ErrorCode::KeyCommitmentMismatch`]
 /// on tampered `.vcrypt` headers, [`ErrorCode::AuthenticationFailed`] on tampered payloads,
 /// [`ErrorCode::NoMatchingCredential`] if no credential unlocks any slot, or I/O/limit errors.
 pub fn open_stream<R: Read, W: Write>(
@@ -374,8 +395,8 @@ pub fn inspect_stream<R: Read>(input: R, limits: &OpenLimits) -> Result<HeaderIn
 ///
 /// # Errors
 ///
-/// Returns [`ErrorCode::UnsupportedFormat`] if `input` is not `.vcrypt` v1 (or if built with
-/// `--features fips`), or any unlock/seal/PQC/I/O error.
+/// Returns [`ErrorCode::UnsupportedFormat`] if `input` is not `.vcrypt` v1,
+/// or any unlock/seal/PQC/I/O error.
 pub fn export_to_age_stream<R: Read, W: Write>(
     input: R,
     output: W,

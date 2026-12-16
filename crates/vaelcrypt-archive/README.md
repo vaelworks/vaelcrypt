@@ -31,22 +31,22 @@ let identity = neotales_crypto_file::Identity::parse_age(
 ).map_err(vaelcrypt_archive::Error::from)?;
 
 let archive_path = dir.path().join("bundle.tar.zst.vcrypt");
-let (pub_create, _) = create_archive(
+let created = create_archive(
     &[src],
     &archive_path,
     &[SealTarget::Recipient(&key.public)],
     ArchiveOptions { flat: true, ..ArchiveOptions::default() },
 )?;
-assert_eq!(pub_create, Publication::Synced);
+assert_eq!(created.publication, Publication::Synced);
 
 let out_dir = dir.path().join("restored");
-let (pub_extract, _) = extract_archive(
+let extracted = extract_archive(
     fs::File::open(&archive_path)?,
     &out_dir,
     &[UnlockCredential::Identity(&identity)],
     DecryptOptions::default(),
 )?;
-assert_eq!(pub_extract, Publication::Synced);
+assert_eq!(extracted.publication, Publication::Synced);
 assert_eq!(fs::read(out_dir.join("doc.txt"))?, b"classified payload");
 # Ok(())
 # }

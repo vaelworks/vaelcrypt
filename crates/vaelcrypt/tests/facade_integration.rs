@@ -12,12 +12,14 @@ use std::{
 
 use sha2::{Digest, Sha256};
 use vaelcrypt::{
-    ArchiveOptions, CipherPreference, ContainerFormat, DecryptOptions, EncryptOptions, ErrorCode,
-    ExportToAgeOptions, Identity, KeyGenKind, Keybook, Member, OpenLimits, PassphraseKdf,
-    PqcAssessment, PqcEnforcement, PqcPolicy, ProgressEvent, PublicMetadata, Publication,
-    RecipientTargetSpec, RecoveryKey, SealTarget, SecretBytes, SenderSettings, UnlockCredential,
+    ArchiveCreateReport, ArchiveExtractReport, ArchiveOptions, CipherPreference, ContactSummary,
+    ContainerFormat, DecryptOptions, EncryptOptions, ErrorCode, ExportToAgeOptions, Identity,
+    KeyGenKind, Keybook, Member, OpenLimits, PassphraseKdf, PqcAssessment, PqcEnforcement,
+    PqcPolicy, ProgressEvent, PublicMetadata, Publication, RecipientTargetSpec, RecoveryKey,
+    ResolvedRecipientSummary, SealTarget, SecretBytes, SenderSettings, UnlockCredential,
     ZipExportOptions, ZipHandoff, create_archive, create_encrypted_zip, decrypt_file, encrypt_file,
-    export_file_to_age, extract_archive, generate_key, inspect_file,
+    export_file_to_age, export_to_age_stream, extract_archive, extract_unverified_ssh_public_key,
+    fetch_keys, generate_key, inspect_file, inspect_stream, open_stream, seal_stream,
 };
 
 fn private_dir() -> tempfile::TempDir {
@@ -341,7 +343,7 @@ fn facade_archive_tree_and_flat_roundtrips_for_vcrypt_and_age() {
         } else {
             vec![tree.clone()]
         };
-        let (pub_create, seal_rep) = create_archive(
+        let created = create_archive(
             &inputs,
             &arc_path,
             &[SealTarget::Recipient(&key.public)],
@@ -352,19 +354,19 @@ fn facade_archive_tree_and_flat_roundtrips_for_vcrypt_and_age() {
             },
         )
         .unwrap();
-        assert_eq!(pub_create, Publication::Synced);
-        assert_eq!(seal_rep.format, format);
+        assert_eq!(created.publication, Publication::Synced);
+        assert_eq!(created.seal.format, format);
 
         let out_dir = dir.path().join(format!("out-{label}"));
-        let (pub_extract, open_rep) = extract_archive(
+        let extracted = extract_archive(
             fs::File::open(&arc_path).unwrap(),
             &out_dir,
             &[UnlockCredential::Identity(&id)],
             DecryptOptions::default(),
         )
         .unwrap();
-        assert_eq!(pub_extract, Publication::Synced);
-        assert_eq!(open_rep.format, format);
+        assert_eq!(extracted.publication, Publication::Synced);
+        assert_eq!(extracted.open.format, format);
 
         if flat {
             assert_eq!(fs::read(out_dir.join("readme.md")).unwrap(), b"# project\n");
@@ -435,4 +437,89 @@ fn facade_winzip_export_pq_envelope_verification() {
     let zip_pw = pass_line.strip_prefix("password:").unwrap();
     assert_eq!(zip_pw.len(), 43);
     assert!(seven_zip_tests(&out_dir.join("archive.zip"), zip_pw));
+}
+
+#[test]
+fn facade_root_exports_and_sorted_self_inclusion_order() {
+    // Verify newly re-exported items are reachable at `vaelcrypt::` root.
+    assert_ne!(std::any::type_name::<ContactSummary>(), "");
+    assert_ne!(std::any::type_name::<ResolvedRecipientSummary>(), "");
+    assert_ne!(std::any::type_name::<ArchiveCreateReport>(), "");
+    assert_ne!(std::any::type_name::<ArchiveExtractReport>(), "");
+    let key = generate_key(KeyGenKind::AgePq).unwrap();
+    let id = Identity::parse_age(key.private_pem_or_bech32.as_str().unwrap()).unwrap();
+    let mut sealed = Vec::new();
+    let seal_rep = seal_stream(
+        b"facade-stream".as_slice(),
+        &mut sealed,
+        &[SealTarget::Recipient(&key.public)],
+        EncryptOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(seal_rep.format, ContainerFormat::VcryptV1);
+    let info = inspect_stream(sealed.as_slice(), &OpenLimits::default()).unwrap();
+    assert_eq!(info.format, ContainerFormat::VcryptV1);
+    let mut opened = Vec::new();
+    let open_rep = open_stream(
+        sealed.as_slice(),
+        &mut opened,
+        &[UnlockCredential::Identity(&id)],
+        DecryptOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(open_rep.format, ContainerFormat::VcryptV1);
+    assert_eq!(opened, b"facade-stream");
+    let mut exported = Vec::new();
+    let export_rep = export_to_age_stream(
+        sealed.as_slice(),
+        &mut exported,
+        &[UnlockCredential::Identity(&id)],
+        &[SealTarget::Recipient(&key.public)],
+        ExportToAgeOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(export_rep.format, ContainerFormat::Age);
+    assert_ne!(std::any::type_name_of_val(&fetch_keys), "");
+    assert!(
+        extract_unverified_ssh_public_key(b"".as_slice())
+            .unwrap()
+            .is_none()
+    );
+
+    let err = RecipientTargetSpec::new()
+        .resolve_optional(None, None)
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::NoRecipients);
+    assert!(!err.to_string().contains("--to"));
+
+    let dir = private_dir();
+    let mut pairs = [
+        generate_key(KeyGenKind::AgePq).unwrap().public,
+        generate_key(KeyGenKind::AgePq).unwrap().public,
+    ];
+    pairs.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    let self_rec = &pairs[0];
+    let other_rec = &pairs[1];
+
+    let sender_path = dir.path().join("sender.toml");
+    let sender = SenderSettings::at(sender_path);
+    sender.set(self_rec).unwrap();
+
+    let resolved = RecipientTargetSpec::new()
+        .with_to(other_rec.as_str())
+        .with_include_self(true)
+        .resolve_optional(None, Some(&sender))
+        .unwrap();
+    assert!(resolved.included_self);
+    assert_eq!(resolved.recipients.len(), 2);
+    assert_eq!(resolved.recipients[0].as_str(), self_rec.as_str());
+    assert_eq!(resolved.recipients[1].as_str(), other_rec.as_str());
+    assert_eq!(
+        resolved.attributions[0].recipient.as_str(),
+        self_rec.as_str()
+    );
+    assert_eq!(
+        resolved.attributions[1].recipient.as_str(),
+        other_rec.as_str()
+    );
 }

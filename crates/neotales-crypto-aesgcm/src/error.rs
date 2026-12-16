@@ -40,6 +40,12 @@ impl ErrorCode {
             Self::RngFailed => "CRYPTO_GCM_E_RNG_FAILED",
         }
     }
+
+    /// Alias for [`Self::as_str`] for FFI/C-ABI callers.
+    #[must_use]
+    pub const fn code_str(self) -> &'static str {
+        self.as_str()
+    }
 }
 
 impl fmt::Display for ErrorCode {

@@ -1,3 +1,6 @@
+// Unit test rationale (code-ergonomics.md case 1 & 2): exercises crate-private
+// `native_archive::pack` / `native_archive::extract` / `Stage` error and boundary paths
+// alongside public archive pipeline invariants.
 use std::fs;
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
@@ -873,7 +876,7 @@ fn public_archive_requires_late_authentication_and_refuses_last_moment_clobber()
 
     // Use binary .age so chunked decryption streams into staging before EOF.
     let path = temp.path().join("encrypted.tar.zst.age");
-    let (pub_res, _) = create_archive(
+    let created = create_archive(
         &[source],
         &path,
         &[SealTarget::Recipient(&recipient)],
@@ -883,7 +886,7 @@ fn public_archive_requires_late_authentication_and_refuses_last_moment_clobber()
         },
     )
     .unwrap();
-    assert_eq!(pub_res, Publication::Synced);
+    assert_eq!(created.publication, Publication::Synced);
     let ciphertext = fs::read(path).unwrap();
     assert!(ciphertext.len() > 512 * 1024);
     let destination = temp.path().join("out");
@@ -1046,7 +1049,7 @@ fn flat_mode_packs_regular_files_and_rejects_directories_symlinks_and_duplicates
 
     // Succeeds on distinct regular files with default .vcrypt v1.
     let out = temp.path().join("flat.tar.zst.vcrypt");
-    let (publication, seal_report) = create_archive(
+    let created = create_archive(
         &[file1, file2],
         &out,
         &[SealTarget::Recipient(&recipient)],
@@ -1056,19 +1059,19 @@ fn flat_mode_packs_regular_files_and_rejects_directories_symlinks_and_duplicates
         },
     )
     .unwrap();
-    assert_eq!(publication, Publication::Synced);
-    assert_eq!(seal_report.format, ContainerFormat::VcryptV1);
+    assert_eq!(created.publication, Publication::Synced);
+    assert_eq!(created.seal.format, ContainerFormat::VcryptV1);
 
     let restored = temp.path().join("restored");
-    let (extract_pub, open_report) = extract_archive(
+    let extracted = extract_archive(
         fs::File::open(&out).unwrap(),
         &restored,
         &[UnlockCredential::Identity(&identity)],
         DecryptOptions::default(),
     )
     .unwrap();
-    assert_eq!(extract_pub, Publication::Synced);
-    assert_eq!(open_report.format, ContainerFormat::VcryptV1);
+    assert_eq!(extracted.publication, Publication::Synced);
+    assert_eq!(extracted.open.format, ContainerFormat::VcryptV1);
     assert_eq!(fs::read(restored.join("alpha.txt")).unwrap(), b"one");
     assert_eq!(fs::read(restored.join("beta.bin")).unwrap(), b"two");
 }
@@ -1082,7 +1085,7 @@ fn extract_archive_rejects_armored_age_raw_tar_zstd_and_zip() {
 
     // Armored .age archive
     let armored_path = temp.path().join("armored.tar.zst.age");
-    let (pub_res, _) = create_archive(
+    let created = create_archive(
         &[src],
         &armored_path,
         &[SealTarget::Recipient(&recipient)],
@@ -1094,7 +1097,7 @@ fn extract_archive_rejects_armored_age_raw_tar_zstd_and_zip() {
         },
     )
     .unwrap();
-    assert_eq!(pub_res, Publication::Synced);
+    assert_eq!(created.publication, Publication::Synced);
     let err = extract_archive(
         fs::File::open(&armored_path).unwrap(),
         &temp.path().join("out-armor"),
@@ -1153,7 +1156,7 @@ fn streams_native_archive_larger_than_four_gib() {
     let (recipient, identity) = gen_pq_pair();
     let path = temp.path().join("encrypted.tar.zst.vcrypt");
     let mut packed_bytes = 0;
-    let (pub_res, _) = create_archive(
+    let created = create_archive(
         &[source],
         &path,
         &[SealTarget::Recipient(&recipient)],
@@ -1167,11 +1170,11 @@ fn streams_native_archive_larger_than_four_gib() {
         },
     )
     .unwrap();
-    assert_eq!(pub_res, Publication::Synced);
+    assert_eq!(created.publication, Publication::Synced);
     assert!(packed_bytes > 0);
     let destination = temp.path().join("out");
     let mut extracted_bytes = 0;
-    let (publication, _) = extract_archive(
+    let extracted = extract_archive(
         fs::File::open(path).unwrap(),
         &destination,
         &[UnlockCredential::Identity(&identity)],
@@ -1185,7 +1188,7 @@ fn streams_native_archive_larger_than_four_gib() {
         },
     )
     .unwrap();
-    assert_eq!(publication, Publication::Synced);
+    assert_eq!(extracted.publication, Publication::Synced);
     assert!(extracted_bytes > 0);
     let mut restored = fs::File::open(destination.join("large")).unwrap();
     assert_eq!(restored.metadata().unwrap().len(), size);

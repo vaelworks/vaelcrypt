@@ -57,7 +57,7 @@
 mod error;
 mod format;
 
-use std::fmt;
+use std::{fmt, ops::Deref};
 
 use aes::{Aes128, Aes256};
 use cbc::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit, block_padding::Pkcs7};
@@ -65,7 +65,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use pbkdf2::pbkdf2_hmac;
 use sha2::{Sha256, Sha384, Sha512};
 use subtle::ConstantTimeEq;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub use error::{Error, ErrorCode, Result};
 pub use format::{
@@ -76,10 +76,73 @@ pub use format::{
     KeySize, OpenLimits, parse_header,
 };
 
+/// Variable-length secret plaintext buffer that zeroizes on drop and redacts `Debug`.
+///
+/// Intentionally omits `Clone` and `Display` to prevent accidental secret copying or logging.
+#[derive(ZeroizeOnDrop)]
+pub struct SecretBytes(Zeroizing<Vec<u8>>);
+
+impl SecretBytes {
+    /// Wraps raw secret bytes; takes ownership so the caller's buffer is not duplicated.
+    #[must_use]
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+
+    pub(crate) fn from_zeroizing(bytes: Zeroizing<Vec<u8>>) -> Self {
+        Self(bytes)
+    }
+
+    /// Exposes the raw secret bytes as a slice.
+    #[must_use]
+    pub fn expose(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// Returns the raw secret bytes as a slice (alias for [`Self::expose`]).
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// Returns the number of secret bytes.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Returns `true` if the secret buffer is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl AsRef<[u8]> for SecretBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Deref for SecretBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SecretBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SecretBytes([REDACTED])")
+    }
+}
+
 /// Decrypted plaintext (zeroized on drop) and authenticated metadata from [`decrypt`].
+#[non_exhaustive]
 pub struct DecryptedPayload {
     /// Decrypted plaintext bytes, automatically zeroized when dropped.
-    pub plaintext: Zeroizing<Vec<u8>>,
+    pub plaintext: SecretBytes,
     /// Authenticated, unencrypted metadata bytes carried in the envelope.
     pub metadata: Vec<u8>,
 }
@@ -88,13 +151,19 @@ impl DecryptedPayload {
     /// Returns the decrypted plaintext slice.
     #[must_use]
     pub fn plaintext(&self) -> &[u8] {
-        &self.plaintext
+        self.plaintext.as_slice()
     }
 
     /// Returns the authenticated metadata slice.
     #[must_use]
     pub fn metadata(&self) -> &[u8] {
         &self.metadata
+    }
+
+    /// Consumes the payload and returns owned `(plaintext, metadata)`.
+    #[must_use]
+    pub fn into_parts(self) -> (SecretBytes, Vec<u8>) {
+        (self.plaintext, self.metadata)
     }
 }
 
@@ -475,7 +544,7 @@ fn decrypt_cbc<C>(
     key: &cbc::cipher::Key<cbc::Decryptor<C>>,
     iv: &[u8; IV_LEN],
     ciphertext: &[u8],
-) -> Result<Zeroizing<Vec<u8>>>
+) -> Result<SecretBytes>
 where
     C: cbc::cipher::BlockCipherDecrypt
         + cbc::cipher::KeyInit
@@ -488,7 +557,7 @@ where
         .len();
     buf[unpadded_len..].zeroize();
     buf.truncate(unpadded_len);
-    Ok(buf)
+    Ok(SecretBytes::from_zeroizing(buf))
 }
 
 /// Deterministic test-only entry point for verifying canonical polyglot test vectors.

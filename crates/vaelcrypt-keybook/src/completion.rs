@@ -17,6 +17,7 @@ const COMPLETION_BUSY_TIMEOUT: Duration = Duration::from_millis(25);
 
 /// Target category queried by [`completion_candidates_readonly`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum CompletionTarget {
     /// All saved contact names (local contacts and pinned forge accounts).
     Contacts,
@@ -122,6 +123,58 @@ fn query_candidates(
     Some(raw_candidates)
 }
 
+fn next_prefix_bound(prefix: &str) -> Option<String> {
+    let mut chars: Vec<char> = prefix.chars().collect();
+    while let Some(last) = chars.pop() {
+        let mut next = u32::from(last).saturating_add(1);
+        if (0xD800..=0xDFFF).contains(&next) {
+            next = 0xE000;
+        }
+        if let Some(ch) = char::from_u32(next) {
+            chars.push(ch);
+            return Some(chars.into_iter().collect());
+        }
+    }
+    None
+}
+
+fn query_prefix_names(
+    conn: &Connection,
+    table: &str,
+    extra_filter: Option<&str>,
+    prefix: &str,
+    limit: i64,
+) -> Option<Vec<String>> {
+    let filter_prefix = extra_filter.map_or_default(|cond| format!("{cond} AND "));
+    if prefix.is_empty() {
+        let where_clause = extra_filter.map_or_default(|cond| format!("WHERE {cond} "));
+        let sql = format!("SELECT name FROM {table} {where_clause}ORDER BY name LIMIT ?1");
+        let mut stmt = conn.prepare(&sql).ok()?;
+        let rows = stmt
+            .query_map([limit], |row| row.get::<_, String>(0))
+            .ok()?;
+        Some(rows.filter_map(Result::ok).collect())
+    } else if let Some(end) = next_prefix_bound(prefix) {
+        let sql = format!(
+            "SELECT name FROM {table} WHERE {filter_prefix}name >= ?1 AND name < ?2 ORDER BY name LIMIT ?3"
+        );
+        let mut stmt = conn.prepare(&sql).ok()?;
+        let rows = stmt
+            .query_map(params![prefix, end, limit], |row| row.get::<_, String>(0))
+            .ok()?;
+        Some(rows.filter_map(Result::ok).collect())
+    } else {
+        let sql = format!(
+            "SELECT name FROM {table} WHERE {filter_prefix}name >= ?1 ORDER BY name LIMIT ?2"
+        );
+        let mut stmt = conn.prepare(&sql).ok()?;
+        let rows = stmt
+            .query_map(params![prefix, limit], |row| row.get::<_, String>(0))
+            .ok()?;
+        Some(rows.filter_map(Result::ok).collect())
+    }
+}
+
 fn fetch_raw_candidates(
     conn: &Connection,
     target: CompletionTarget,
@@ -131,36 +184,25 @@ fn fetch_raw_candidates(
     let limit = i64::try_from(MAX_CANDIDATES).unwrap_or(200);
     match target {
         CompletionTarget::Contacts => {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT name FROM contacts
-                     WHERE (?1 = '' OR substr(name, 1, length(?1)) = ?1)
-                     ORDER BY name LIMIT ?2",
-                )
-                .ok()?;
-            let rows = stmt
-                .query_map(params![prefix, limit], |row| row.get::<_, String>(0))
-                .ok()?;
+            let names = query_prefix_names(conn, "contacts", None, prefix, limit)?;
             Some(
-                rows.filter_map(Result::ok)
+                names
+                    .into_iter()
                     .filter(|name| normalize_contact(name).is_ok_and(|norm| norm == *name))
                     .collect(),
             )
         }
         CompletionTarget::ForgeAccounts => {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT name FROM contacts
-                     WHERE instr(name, ':') > 0
-                       AND (?1 = '' OR substr(name, 1, length(?1)) = ?1)
-                     ORDER BY name LIMIT ?2",
-                )
-                .ok()?;
-            let rows = stmt
-                .query_map(params![prefix, limit], |row| row.get::<_, String>(0))
-                .ok()?;
+            let names = query_prefix_names(
+                conn,
+                "contacts",
+                Some("instr(name, ':') > 0"),
+                prefix,
+                limit,
+            )?;
             Some(
-                rows.filter_map(Result::ok)
+                names
+                    .into_iter()
                     .filter(|name| {
                         name.parse::<RemoteSource>()
                             .is_ok_and(|src| src.to_string() == *name)
@@ -169,21 +211,8 @@ fn fetch_raw_candidates(
             )
         }
         CompletionTarget::Lists => {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT name FROM groups
-                     WHERE (?1 = '' OR substr(name, 1, length(?1)) = ?1)
-                     ORDER BY name LIMIT ?2",
-                )
-                .ok()?;
-            let rows = stmt
-                .query_map(params![prefix, limit], |row| row.get::<_, String>(0))
-                .ok()?;
-            Some(
-                rows.filter_map(Result::ok)
-                    .filter(|name| valid_slug(name))
-                    .collect(),
-            )
+            let names = query_prefix_names(conn, "groups", None, prefix, limit)?;
+            Some(names.into_iter().filter(|name| valid_slug(name)).collect())
         }
         CompletionTarget::ListMembers => {
             let list = list_name?;
@@ -207,7 +236,12 @@ fn fetch_raw_candidates(
                 let formatted = match kind.as_str() {
                     "contact" if normalize_contact(&value).is_ok_and(|n| n == value) => value,
                     "group" if valid_slug(&value) => format!("@{value}"),
-                    "key" => value,
+                    "key" => {
+                        let Ok(rec) = neotales_crypto_file::Recipient::parse(&value) else {
+                            continue;
+                        };
+                        rec.as_str().to_owned()
+                    }
                     _ => continue,
                 };
                 if formatted.starts_with(prefix) {
@@ -222,11 +256,18 @@ fn fetch_raw_candidates(
 fn is_safe_completion_token(token: &str) -> bool {
     !token.is_empty()
         && token.len() <= MAX_TOKEN_BYTES
-        && !token.chars().any(|ch| {
-            ch.is_control()
-                || ch.is_whitespace()
-                || matches!(ch, '\'' | '"' | '$' | '`' | '\\' | ';')
+        && token.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'.' | b'_' | b':' | b'@' | b'+' | b'/' | b'=' | b'-')
         })
+}
+
+fn resolve_db_parent(db_path: &Path) -> Option<&Path> {
+    match db_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => Some(p),
+        Some(_) => Some(Path::new(".")),
+        None => None,
+    }
 }
 
 #[cfg(unix)]
@@ -238,7 +279,7 @@ fn verify_readonly_db_path(db_path: &Path) -> bool {
     };
 
     let user = geteuid().as_raw();
-    let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+    let Some(parent) = resolve_db_parent(db_path) else {
         return false;
     };
     let Some(file_name) = db_path.file_name() else {
@@ -325,7 +366,7 @@ fn verify_readonly_db_path(db_path: &Path) -> bool {
 
 #[cfg(not(unix))]
 fn verify_readonly_db_path(db_path: &Path) -> bool {
-    let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+    let Some(parent) = resolve_db_parent(db_path) else {
         return false;
     };
     let Ok(parent_meta) = std::fs::symlink_metadata(parent) else {

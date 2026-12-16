@@ -66,6 +66,8 @@ pub enum ErrorCode {
     AppearanceIo = 26,
     /// Underlying filesystem or system I/O error.
     Io = 27,
+    /// Underlying cryptographic operation failed or was rejected by policy.
+    Crypto = 28,
 }
 
 impl ErrorCode {
@@ -100,6 +102,7 @@ impl ErrorCode {
             Self::AppearanceInvalid => "KEYBOOK_E_APPEARANCE_INVALID",
             Self::AppearanceIo => "KEYBOOK_E_APPEARANCE_IO",
             Self::Io => "KEYBOOK_E_IO",
+            Self::Crypto => "KEYBOOK_E_CRYPTO",
         }
     }
 
@@ -230,7 +233,17 @@ impl From<io::Error> for Error {
 
 impl From<neotales_crypto_file::Error> for Error {
     fn from(err: neotales_crypto_file::Error) -> Self {
-        Self::with_source(ErrorCode::InvalidKey, "invalid public key", err)
+        use neotales_crypto_file::ErrorCode as C;
+        match err.code() {
+            C::InvalidInput => Self::with_source(ErrorCode::InvalidKey, "invalid public key", err),
+            C::LimitExceeded | C::HeaderTooLarge => Self::with_source(
+                ErrorCode::LimitExceeded,
+                "key size or count limit exceeded",
+                err,
+            ),
+            C::Io => Self::with_source(ErrorCode::Io, "cryptographic I/O operation failed", err),
+            _ => Self::with_source(ErrorCode::Crypto, "cryptographic operation failed", err),
+        }
     }
 }
 

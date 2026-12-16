@@ -5,7 +5,8 @@ use std::time::Instant;
 
 use neotales_crypto_aesgcm::{
     DEFAULT_MAX_INPUT_BYTES, EncryptOptions, ErrorCode, FORMAT_VERSION, HEADER_LEN, HashAlgorithm,
-    KeySize, NONCE_LEN, OpenLimits, TAG_LEN, crate_version, decrypt, encrypt, parse_header,
+    KeySize, NONCE_LEN, OpenLimits, SecretBytes, TAG_LEN, crate_version, decrypt, encrypt,
+    parse_header,
 };
 
 #[derive(Debug)]
@@ -449,6 +450,26 @@ fn empty_password_and_limit_checks() {
     // Error Debug/Display never leaks password
     let auth_err = decrypt(b"super-secret-password", &env, &OpenLimits::default()).unwrap_err();
     assert_eq!(auth_err.code(), ErrorCode::AuthFailed);
+    assert_eq!(auth_err.code().code_str(), auth_err.code().as_str());
     let rendered = format!("{auth_err} {auth_err:?}");
     assert!(!rendered.contains("super-secret-password"));
+}
+
+#[test]
+fn secret_bytes_wrapper_exposes_slice_and_redacts_debug() {
+    let secret = SecretBytes::new(b"top-secret-plaintext".to_vec());
+    assert_eq!(secret.expose(), b"top-secret-plaintext");
+    assert_eq!(secret.as_slice(), b"top-secret-plaintext");
+    assert_eq!(&*secret, b"top-secret-plaintext");
+    assert_eq!(secret.as_ref(), b"top-secret-plaintext");
+    assert_eq!(secret.len(), 20);
+    assert!(!secret.is_empty());
+
+    let dbg = format!("{secret:?}");
+    assert_eq!(dbg, "SecretBytes([REDACTED])");
+    assert!(!dbg.contains("top-secret-plaintext"));
+
+    let empty = SecretBytes::new(Vec::new());
+    assert!(empty.is_empty());
+    assert_eq!(empty.len(), 0);
 }

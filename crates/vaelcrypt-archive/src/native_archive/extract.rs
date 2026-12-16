@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use neotales_crypto_file::{DecryptOptions, OpenReport, VCRYPT_MAGIC, open_stream};
+use neotales_crypto_file::{DecryptOptions, VCRYPT_MAGIC, open_stream};
 
 use super::error::ArchiveError;
 use crate::{
@@ -36,7 +36,7 @@ pub(super) fn checked(
     credentials: &[neotales_crypto_file::UnlockCredential<'_>],
     options: DecryptOptions<'_>,
     check: &dyn Fn(&[File]) -> Result<()>,
-) -> Result<(Publication, OpenReport)> {
+) -> Result<super::ArchiveExtractReport> {
     static EXTRACTION: Mutex<()> = Mutex::new(());
     let _slot = match EXTRACTION.try_lock() {
         Ok(slot) => slot,
@@ -133,7 +133,10 @@ pub(super) fn checked(
             Ok(())
         }
     })?;
-    Ok((publication, report))
+    Ok(super::ArchiveExtractReport {
+        publication,
+        open: report,
+    })
 }
 
 fn commit_with_rollback(
@@ -344,6 +347,8 @@ pub(super) fn extract<R: Read>(
 mod tests {
     use super::*;
 
+    // Unit test rationale (code-ergonomics.md case 1 & 3): exercises exact byte-budget
+    // boundary and EOF preservation on the crate-private `InputBudget` reader wrapper.
     #[test]
     fn ciphertext_budget_does_not_forge_eof() {
         for (data, should_fail) in [(b"a".as_slice(), false), (b"ab".as_slice(), true)] {

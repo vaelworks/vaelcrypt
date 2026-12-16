@@ -28,6 +28,7 @@ pub(super) fn extract<R: Read>(
     let mut seen = Seen::default();
     let mut pending = Pending::default();
     let mut metadata_used = 0u64;
+    let mut copy_buf = zeroize::Zeroizing::new(vec![0u8; 64 * 1024]);
 
     {
         let entries = archive.entries()?.raw(true);
@@ -100,7 +101,8 @@ pub(super) fn extract<R: Read>(
                 let mut file = stage
                     .create_file(&path)
                     .map_err(|e| member_error(&path, e))?;
-                let copied = copy_exact(&mut entry, &mut file, size, &check_deadline)?;
+                let copied =
+                    copy_exact(&mut entry, &mut file, size, &mut copy_buf, &check_deadline)?;
                 if copied != size {
                     return Err(ArchiveError::Malformed {
                         path: display_path(&path),
@@ -357,10 +359,10 @@ fn copy_exact<R: Read, W: Write>(
     reader: &mut R,
     writer: &mut W,
     size: u64,
+    buffer: &mut [u8],
     check_deadline: impl Fn() -> Result<(), ArchiveError>,
 ) -> Result<u64, ArchiveError> {
     let mut remaining = size;
-    let mut buffer = vec![0u8; 64 * 1024].into_boxed_slice();
     while remaining > 0 {
         check_deadline()?;
         let max = usize::try_from(remaining.min(buffer.len() as u64)).unwrap_or(buffer.len());

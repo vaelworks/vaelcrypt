@@ -29,6 +29,7 @@ const MAX_CHAINS_PER_NODE: usize = 64;
 
 /// A snapshot of one contact's pinned public keys.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct Contact {
     /// Local name or canonical `provider:handle`.
     pub name: String,
@@ -67,6 +68,7 @@ impl Contact {
 
 /// JSON-serializable summary of a [`Contact`] for CLI `--json` output.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ContactSummary {
     /// Contact name or canonical `provider:handle`.
     pub name: String,
@@ -78,6 +80,7 @@ pub struct ContactSummary {
 
 /// JSON-serializable summary of one public key.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct KeySummary {
     /// Canonical recipient string.
     pub key: String,
@@ -91,6 +94,7 @@ pub struct KeySummary {
 
 /// An explicit contact, individual public key, or nested recipient list (group).
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum Member {
     /// Pinned local or forge contact by name.
     Contact(String),
@@ -134,6 +138,7 @@ impl Member {
 /// One deduplicated resolved recipient with its post-quantum classification and
 /// exact attribution back to the requested top-level selections.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct ResolvedRecipient {
     /// The canonical recipient to review and use for encryption.
     pub recipient: Recipient,
@@ -144,6 +149,20 @@ pub struct ResolvedRecipient {
 }
 
 impl ResolvedRecipient {
+    /// Constructs a [`ResolvedRecipient`] entry.
+    #[must_use]
+    pub const fn new(
+        recipient: Recipient,
+        source_indices: Vec<usize>,
+        attribution_chains: Vec<Vec<String>>,
+    ) -> Self {
+        Self {
+            recipient,
+            source_indices,
+            attribution_chains,
+        }
+    }
+
     /// Returns `true` if this recipient uses post-quantum hybrid cryptography.
     #[must_use]
     pub const fn is_post_quantum(&self) -> bool {
@@ -177,6 +196,7 @@ impl ResolvedRecipient {
 
 /// JSON-serializable summary of a [`ResolvedRecipient`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ResolvedRecipientSummary {
     /// Canonical public recipient string.
     pub recipient: String,
@@ -226,6 +246,7 @@ pub fn assess_resolved_pqc(resolved: &[ResolvedRecipient]) -> PqcAssessment {
 
 /// An inspected group's direct members and revision used for checked writes.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct GroupInspection {
     name: String,
     revision: [u8; 16],
@@ -255,6 +276,7 @@ impl GroupInspection {
 
 /// Exact pins and group references for a proposed saved-contact removal.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct ContactRemoval {
     origin: Arc<()>,
     token: Arc<()>,
@@ -286,6 +308,7 @@ impl ContactRemoval {
 
 /// A snapshot of a target group and the exact members proposed for addition.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct GroupAddition {
     target: String,
     target_revision: [u8; 16],
@@ -315,6 +338,7 @@ impl GroupAddition {
 
 /// A frozen, untrusted proposal for a first forge import or pin refresh.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct PinUpdate {
     origin: Arc<()>,
     fetched: FetchedKeys,

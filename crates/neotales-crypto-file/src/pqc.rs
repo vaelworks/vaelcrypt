@@ -4,14 +4,16 @@ use crate::error::{Error, ErrorCode, Result};
 
 /// Policy governing classical (non-post-quantum) recipients, identities, and containers.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum PqcEnforcement {
     /// Allow classical operations while populating advisory warnings when enabled.
     #[default]
     WarnClassical,
-    /// Reject classical recipients during encryption/export; allow decrypting classical inputs
-    /// with an advisory note (`AGE_PQC_REQUIRED=ALLOW_ONLY_DECRYPT`).
+    /// Reject classical recipients during encryption/export; allow decrypting inputs with an
+    /// advisory note.
     StrictEncryptOnly,
-    /// Reject all classical encryption and decryption (`--pqc-only` / `VCRYPT_PQC_REQUIRED=yes`).
+    /// Reject all non-post-quantum encryption and decryption (rejects `ClassicalOnly`,
+    /// `MixedClassical`, and `Unknown` containers).
     StrictAll,
 }
 
@@ -53,11 +55,26 @@ impl PqcPolicy {
 
 /// Warning emitted in [`crate::SealReport`] when encrypting to at least one classical target.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct ClassicalWarning {
     /// Deduplicated canonical names of classical target kinds present.
     pub recipient_kinds: Vec<String>,
-    /// Human-readable warning text (without `"warning: "` prefix).
+    /// Human-readable product-agnostic warning text (without `"warning: "` prefix).
     pub message: String,
+}
+
+impl ClassicalWarning {
+    /// Returns the deduplicated canonical names of classical target kinds present.
+    #[must_use]
+    pub fn kinds(&self) -> &[String] {
+        &self.recipient_kinds
+    }
+
+    /// Returns the human-readable product-agnostic warning message.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        &self.message
+    }
 }
 
 /// Overall post-quantum classification of a target set or container header.
@@ -76,13 +93,34 @@ pub enum PqcAssessment {
 
 /// Advisory summary returned in [`crate::OpenReport`].
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct PqcAdvisory {
     /// Assessed post-quantum status of the opened container header.
     pub assessment: PqcAssessment,
     /// Deduplicated classical slot/stanza names observed in the header.
     pub classical_kinds: Vec<String>,
-    /// Optional human-readable advisory note when the input lacks post-quantum protection.
+    /// Optional human-readable product-agnostic advisory note when the input lacks post-quantum protection.
     pub message: Option<String>,
+}
+
+impl PqcAdvisory {
+    /// Returns the assessed post-quantum status of the opened container header.
+    #[must_use]
+    pub const fn assessment(&self) -> PqcAssessment {
+        self.assessment
+    }
+
+    /// Returns the deduplicated classical slot/stanza names observed in the header.
+    #[must_use]
+    pub fn kinds(&self) -> &[String] {
+        &self.classical_kinds
+    }
+
+    /// Returns the optional human-readable advisory message.
+    #[must_use]
+    pub fn message(&self) -> Option<&str> {
+        self.message.as_deref()
+    }
 }
 
 /// Evaluates [`PqcPolicy`] against encryption/export targets.
@@ -110,7 +148,7 @@ pub(crate) fn evaluate_seal_policy<'a>(
     }
     let joined = kinds.join(", ");
     let message = format!(
-        "encrypting to classical recipient(s) ({joined}); files may be decrypted by a future quantum computer (harvest-now-decrypt-later). Generate a post-quantum key with 'vcrypt key generate age' (age1pq1...), or suppress with --no-pq-warn / --quiet / VCRYPT_PQC_WARNINGS=off."
+        "classical recipient(s) ({joined}) do not protect against harvest-now-decrypt-later quantum attacks; prefer a post-quantum ML-KEM-768+X25519 (age1pq1...) key"
     );
     Ok(Some(ClassicalWarning {
         recipient_kinds: kinds,
@@ -125,19 +163,59 @@ pub(crate) fn evaluate_open_policy(
     classical_kinds: &[String],
 ) -> Result<PqcAdvisory> {
     let kinds = dedup_kinds(classical_kinds.iter().map(String::as_str));
-    if assessment == PqcAssessment::ClassicalOnly && policy.enforcement == PqcEnforcement::StrictAll
-    {
+    if policy.enforcement == PqcEnforcement::StrictAll && assessment != PqcAssessment::PostQuantum {
+        let (msg, detail) = match assessment {
+            PqcAssessment::ClassicalOnly => (
+                "post-quantum policy rejected classical-only input",
+                kinds.join(", "),
+            ),
+            PqcAssessment::MixedClassical => (
+                "post-quantum policy rejected container with classical recipient(s)",
+                kinds.join(", "),
+            ),
+            _ => (
+                "post-quantum policy rejected container with unrecognized slot or stanza type(s)",
+                if kinds.is_empty() {
+                    "unknown".to_owned()
+                } else {
+                    kinds.join(", ")
+                },
+            ),
+        };
         return Err(Error::with_detail(
             ErrorCode::PqcPolicyRejected,
-            "post-quantum policy rejected classical-only input",
-            kinds.join(", "),
+            msg,
+            detail,
         ));
     }
-    let message = if assessment == PqcAssessment::ClassicalOnly && policy.emit_warnings {
-        let joined = kinds.join(", ");
-        Some(format!(
-            "input was encrypted without post-quantum protection ({joined}); re-encrypt with an age1pq1... key for long-term confidentiality."
-        ))
+    let message = if policy.emit_warnings {
+        match assessment {
+            PqcAssessment::PostQuantum => None,
+            PqcAssessment::ClassicalOnly => {
+                let joined = if kinds.is_empty() {
+                    "classical".to_owned()
+                } else {
+                    kinds.join(", ")
+                };
+                Some(format!(
+                    "input was encrypted without post-quantum protection ({joined}); re-encrypt with a post-quantum (age1pq1...) key for long-term confidentiality"
+                ))
+            }
+            PqcAssessment::MixedClassical => {
+                let joined = if kinds.is_empty() {
+                    "classical".to_owned()
+                } else {
+                    kinds.join(", ")
+                };
+                Some(format!(
+                    "input includes classical recipient(s) ({joined}) that do not protect against harvest-now-decrypt-later quantum attacks; re-encrypt without classical recipients for post-quantum confidentiality"
+                ))
+            }
+            _ => Some(
+                "input contains unrecognized slot or stanza type(s); post-quantum protection could not be verified"
+                    .to_owned(),
+            ),
+        }
     } else {
         None
     };

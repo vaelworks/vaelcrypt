@@ -30,7 +30,8 @@ pub use neotales_crypto_file::{
     OpenReport, PassphraseCallback, PassphraseKdf, Pbkdf2Params, PqcAdvisory, PqcAssessment,
     PqcEnforcement, PqcPolicy, ProgressEvent, PublicMetadata, Recipient, RecipientKind,
     RecoveryKey, ScryptParams, SealReport, SealTarget, SecretBytes, SlotKind, SlotSummary,
-    UnlockCredential, VerifiedPublicMetadata, generate_key,
+    UnlockCredential, VerifiedPublicMetadata, export_to_age_stream,
+    extract_unverified_ssh_public_key, generate_key, inspect_stream, open_stream, seal_stream,
 };
 #[cfg(any(
     target_os = "linux",
@@ -41,15 +42,16 @@ pub use neotales_crypto_file::{
 ))]
 pub use vaelcrypt_archive::VerifiedCiphertextTarget;
 pub use vaelcrypt_archive::{
-    ARCHIVE_OUTPUT_AVAILABLE, ArchiveOptions, PRIVATE_OUTPUT_AVAILABLE, Publication,
-    VERIFIED_CIPHERTEXT_OUTPUT_AVAILABLE, ZipExportOptions, ZipExportReport, ZipHandoff,
-    is_ciphertext_stage_name, write_checked_private_file, write_new_ciphertext_file,
-    write_new_file, write_new_unnamed_file,
+    ARCHIVE_OUTPUT_AVAILABLE, ArchiveCreateReport, ArchiveExtractReport, ArchiveOptions,
+    PRIVATE_OUTPUT_AVAILABLE, Publication, VERIFIED_CIPHERTEXT_OUTPUT_AVAILABLE, ZipExportOptions,
+    ZipExportReport, ZipHandoff, is_ciphertext_stage_name, write_checked_private_file,
+    write_new_ciphertext_file, write_new_file, write_new_unnamed_file,
 };
 pub use vaelcrypt_keybook::{
-    AppearanceFile, CompletionTarget, Contact, ContactRemoval, FetchedKeys, GroupAddition,
-    GroupInspection, Keybook, MAX_RECIPIENTS, Member, PinUpdate, RemoteSource, ResolvedRecipient,
-    Rgb, SenderSettings, TerminalTheme, completion_candidates_readonly,
+    AppearanceFile, CompletionTarget, Contact, ContactRemoval, ContactSummary, FetchedKeys,
+    GroupAddition, GroupInspection, Keybook, MAX_RECIPIENTS, Member, PinUpdate, RemoteSource,
+    ResolvedRecipient, ResolvedRecipientSummary, Rgb, SenderSettings, TerminalTheme,
+    completion_candidates_readonly, fetch_keys,
 };
 
 pub use error::{Error, ErrorCode, Result};
@@ -136,7 +138,7 @@ impl RecipientTargetSpec {
         if self.to.is_empty() && self.lists.is_empty() {
             return Err(Error::new(
                 ErrorCode::NoRecipients,
-                "at least one recipient (--to) or list (--list) is required",
+                "at least one recipient or list is required",
             ));
         }
 
@@ -182,11 +184,12 @@ impl RecipientTargetSpec {
                         "including configured sender exceeds maximum recipient count (128)",
                     ));
                 }
-                attributions.push(ResolvedRecipient {
-                    recipient: self_key,
-                    source_indices: Vec::new(),
-                    attribution_chains: vec![vec!["self".to_owned()]],
-                });
+                let insert_at = attributions
+                    .partition_point(|item| item.recipient.as_str() < self_key.as_str());
+                attributions.insert(
+                    insert_at,
+                    ResolvedRecipient::new(self_key, Vec::new(), vec![vec!["self".to_owned()]]),
+                );
             }
         }
 
@@ -286,11 +289,7 @@ fn resolve_inline_keys(members: &[Member]) -> Result<Vec<ResolvedRecipient>> {
 
     Ok(map
         .into_values()
-        .map(|entry| ResolvedRecipient {
-            recipient: entry.recipient,
-            source_indices: entry.source_indices,
-            attribution_chains: entry.chains,
-        })
+        .map(|entry| ResolvedRecipient::new(entry.recipient, entry.source_indices, entry.chains))
         .collect())
 }
 
@@ -492,7 +491,7 @@ pub fn create_archive(
     destination: &Path,
     targets: &[SealTarget<'_>],
     options: ArchiveOptions<'_>,
-) -> Result<(Publication, SealReport)> {
+) -> Result<ArchiveCreateReport> {
     Ok(vaelcrypt_archive::create_archive(
         inputs,
         destination,
@@ -504,6 +503,8 @@ pub fn create_archive(
 /// Extracts an encrypted `.tar.zst.vcrypt` or binary `.tar.zst.age` archive into `destination`.
 ///
 /// Delegates to [`vaelcrypt_archive::extract_archive`] and maps errors into unified [`Error`].
+/// Enforces a process-global single-flight extraction lock: overlapping calls in the same
+/// process immediately fail with [`ErrorCode::LimitExceeded`].
 ///
 /// # Errors
 ///
@@ -513,7 +514,7 @@ pub fn extract_archive(
     destination: &Path,
     credentials: &[UnlockCredential<'_>],
     options: DecryptOptions<'_>,
-) -> Result<(Publication, OpenReport)> {
+) -> Result<ArchiveExtractReport> {
     Ok(vaelcrypt_archive::extract_archive(
         input,
         destination,

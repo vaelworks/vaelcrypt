@@ -120,15 +120,21 @@ fn rejects_oversized_or_control_char_prefixes_and_unsafe_db_rows() {
         Vec::<String>::new()
     );
 
-    // Inject unsafe rows directly into SQLite and confirm completion filters them out.
+    // Inject unsafe rows (including shell metacharacters and invalid member keys) directly into
+    // SQLite and confirm completion filters them out.
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute(
-        "INSERT INTO contacts VALUES ('bad;rm -rf', 1, 1), ('has space', 1, 1), ('$HOME', 1, 1)",
+        "INSERT INTO contacts VALUES ('bad;rm -rf', 1, 1), ('has space', 1, 1), ('$HOME', 1, 1), ('pipe|cat', 1, 1), ('glob*?[a]', 1, 1), ('sub(cmd)', 1, 1), ('redir>out', 1, 1)",
         [],
     )
     .unwrap();
-    conn.execute("INSERT INTO groups (name) VALUES ('bad`id`')", [])
+    conn.execute("INSERT INTO groups (name) VALUES ('bad`id`'), ('eng')", [])
         .unwrap();
+    conn.execute(
+        "INSERT INTO members (parent, kind, value) VALUES ('eng', 'key', 'not-a-valid-recipient'), ('eng', 'key', 'age1qqq|whoami')",
+        [],
+    )
+    .unwrap();
     drop(conn);
 
     assert_eq!(
@@ -137,6 +143,21 @@ fn rejects_oversized_or_control_char_prefixes_and_unsafe_db_rows() {
     );
     assert_eq!(
         completion_candidates_readonly(Some(&path), CompletionTarget::Lists, "", None),
+        vec!["eng"]
+    );
+    assert_eq!(
+        completion_candidates_readonly(Some(&path), CompletionTarget::ListMembers, "", Some("eng")),
+        Vec::<String>::new()
+    );
+
+    // Bare relative DB path resolves parent `.` cleanly without panicking or failing on empty parent.
+    assert_eq!(
+        completion_candidates_readonly(
+            Some(std::path::Path::new("missing-bare-keybook.sqlite3")),
+            CompletionTarget::Contacts,
+            "",
+            None
+        ),
         Vec::<String>::new()
     );
 }

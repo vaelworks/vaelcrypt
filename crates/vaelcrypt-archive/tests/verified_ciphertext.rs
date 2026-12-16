@@ -115,7 +115,7 @@ fn archive_rejects_its_own_destination_and_extraction_rejects_a_moved_parent() {
     assert_eq!(fixture.path().read_dir().unwrap().count(), 1);
 
     let archive = fixture.path().join("outside.tar.zst.age");
-    let (pub_res, _) = create_archive_to(
+    let created = create_archive_to(
         &[source],
         acquire(&archive),
         &[SealTarget::Recipient(&key.public)],
@@ -125,7 +125,7 @@ fn archive_rejects_its_own_destination_and_extraction_rejects_a_moved_parent() {
         },
     )
     .unwrap();
-    assert_eq!(pub_res, Publication::Synced);
+    assert_eq!(created.publication, Publication::Synced);
 
     let parent = fixture.path().join("parent");
     let moved = fixture.path().join("moved");

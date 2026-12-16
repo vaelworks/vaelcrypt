@@ -19,6 +19,15 @@ struct State {
     reader_closed: bool,
 }
 
+impl Drop for State {
+    fn drop(&mut self) {
+        use zeroize::Zeroize as _;
+        let (first, second) = self.buf.as_mut_slices();
+        first.zeroize();
+        second.zeroize();
+    }
+}
+
 #[derive(Debug)]
 struct Shared {
     state: Mutex<State>,
@@ -38,7 +47,7 @@ pub(crate) struct PipeReader {
 pub(crate) fn bounded_pipe() -> (PipeWriter, PipeReader) {
     let shared = Arc::new(Shared {
         state: Mutex::new(State {
-            buf: VecDeque::with_capacity(64 * 1024),
+            buf: VecDeque::with_capacity(PIPE_CAPACITY),
             eof: false,
             aborted: false,
             reader_closed: false,

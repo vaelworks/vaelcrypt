@@ -12,13 +12,13 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     ContainerFormat, HeaderInspection, OpenReport, SealReport, SlotSummary,
-    cipher::{
-        AEAD_TAG_LEN, AeadCipher, CipherId, CipherPreference, resolve_seal_cipher,
-        validate_open_cipher,
-    },
+    cipher::{AEAD_TAG_LEN, AeadCipher, CipherId, CipherPreference, resolve_seal_cipher},
     error::{Error, ErrorCode, Result},
     pqc::{PqcAssessment, evaluate_open_policy, evaluate_seal_policy},
-    slots::{SealTarget, SlotKind, SlotUnwrapContext, SlotWrapContext, UnlockCredential},
+    slots::{
+        SealTarget, SlotKind, SlotUnwrapContext, SlotWrapContext, UnlockCredential,
+        decode_age_stanza_slot,
+    },
     types::{
         CancelFlag, KeyBytes, MAX_CREATED_UNIX_SECS, OpenLimits, ProgressEvent, PublicMetadata,
         VerifiedPublicMetadata, validate_mime_type,
@@ -74,6 +74,7 @@ pub(crate) struct SealInputs<'a> {
     pub(crate) chunk_size_bytes: u32,
     pub(crate) public_metadata: Option<PublicMetadata<'a>>,
     pub(crate) pqc: crate::pqc::PqcPolicy,
+    pub(crate) limits: Option<&'a OpenLimits>,
     pub(crate) known_total_bytes: Option<u64>,
     pub(crate) cancel: Option<&'a CancelFlag>,
     pub(crate) progress: Option<&'a mut dyn FnMut(ProgressEvent)>,
@@ -234,7 +235,14 @@ pub(crate) fn seal_vcrypt_stream_inner<R: Read, W: Write>(
         emit_progress(&mut opts.progress, ProgressEvent::DerivingKey);
     }
 
-    let limits = OpenLimits::default();
+    let default_limits;
+    let limits = if let Some(l) = opts.limits {
+        l.validate()?;
+        l
+    } else {
+        default_limits = OpenLimits::default();
+        &default_limits
+    };
     let wrap_ctx = SlotWrapContext {
         file_id: &file_id,
         cipher: cipher_id,
@@ -243,18 +251,7 @@ pub(crate) fn seal_vcrypt_stream_inner<R: Read, W: Write>(
         fixed_salt_override,
     };
 
-    let mut encoded_slots = Vec::with_capacity(targets.len());
-    for target in targets {
-        check_cancel(opts.cancel)?;
-        let (kind, slot_flags, body) = target.wrap_vcrypt_slot(&wrap_ctx, &dek, &limits)?;
-        if body.len() > limits.max_slot_body_bytes {
-            return Err(Error::new(
-                ErrorCode::LimitExceeded,
-                "wrapped slot body exceeds max_slot_body_bytes",
-            ));
-        }
-        encoded_slots.push((kind, slot_flags, body));
-    }
+    let encoded_slots = wrap_slots_for_seal(targets, &wrap_ctx, &dek, limits)?;
 
     let header_prefix = serialize_header_prefix(
         cipher_id,
@@ -295,7 +292,7 @@ pub(crate) fn seal_vcrypt_stream_inner<R: Read, W: Write>(
         &header_hash,
         chunk_size,
         opts.known_total_bytes,
-        &limits,
+        limits,
         opts.cancel,
         &mut opts.progress,
     )?;
@@ -309,6 +306,27 @@ pub(crate) fn seal_vcrypt_stream_inner<R: Read, W: Write>(
         chunk_size_bytes: Some(opts.chunk_size_bytes),
         classical_warning: warning,
     })
+}
+
+fn wrap_slots_for_seal(
+    targets: &[SealTarget<'_>],
+    wrap_ctx: &SlotWrapContext<'_>,
+    dek: &KeyBytes,
+    limits: &OpenLimits,
+) -> Result<Vec<(SlotKind, u16, Vec<u8>)>> {
+    let mut encoded_slots = Vec::with_capacity(targets.len());
+    for target in targets {
+        check_cancel(wrap_ctx.cancel)?;
+        let (kind, slot_flags, body) = target.wrap_vcrypt_slot(wrap_ctx, dek, limits)?;
+        if body.len() > limits.max_slot_body_bytes {
+            return Err(Error::new(
+                ErrorCode::LimitExceeded,
+                "wrapped slot body exceeds max_slot_body_bytes",
+            ));
+        }
+        encoded_slots.push((kind, slot_flags, body));
+    }
+    Ok(encoded_slots)
 }
 
 fn serialize_header_prefix(
@@ -370,50 +388,56 @@ fn seal_chunks<R: Read, W: Write>(
     cancel: Option<&CancelFlag>,
     progress: &mut Option<&mut dyn FnMut(ProgressEvent)>,
 ) -> Result<()> {
+    let threads = limits.effective_threads();
     let allow_parallel = cfg!(feature = "parallel")
         && known_total_bytes.is_none_or(|n| n >= PARALLEL_THRESHOLD_BYTES)
-        && limits.effective_threads() > 1;
+        && threads > 1;
     let max_batch_chunks = if allow_parallel {
         let per_chunk = chunk_size + AEAD_TAG_LEN;
-        (limits.max_in_flight_bytes / per_chunk)
-            .clamp(1, limits.effective_threads().saturating_mul(2))
+        (limits.max_in_flight_bytes / per_chunk).clamp(1, threads.saturating_mul(4))
     } else {
         1
+    };
+    #[cfg(feature = "parallel")]
+    let min_parallel_chunks = if chunk_size >= 1_048_576 {
+        2
+    } else {
+        PARALLEL_MIN_CHUNKS
     };
 
     let mut pending_byte: Option<u8> = None;
     let mut chunk_index: u64 = 0;
     let mut total_written: u64 = 0;
 
+    let mut free_pool: Vec<Zeroizing<Vec<u8>>> = Vec::with_capacity(max_batch_chunks);
     let mut batch: Vec<(u64, bool, Zeroizing<Vec<u8>>)> = Vec::with_capacity(max_batch_chunks);
 
     loop {
         check_cancel(cancel)?;
-        batch.clear();
         let mut reached_eof = false;
 
         while batch.len() < max_batch_chunks {
-            let mut buf = Zeroizing::new(Vec::with_capacity(chunk_size + AEAD_TAG_LEN));
-            buf.resize(chunk_size, 0);
+            let mut buf = free_pool
+                .pop()
+                .unwrap_or_else(|| Zeroizing::new(vec![0u8; chunk_size + AEAD_TAG_LEN]));
+            if buf.len() <= chunk_size {
+                buf.resize(chunk_size + 1, 0);
+            }
             let mut offset = 0usize;
             if let Some(b) = pending_byte.take() {
                 buf[0] = b;
                 offset = 1;
             }
-            let read = read_up_to(input, &mut buf[offset..])?;
+            let read = read_up_to(input, &mut buf[offset..=chunk_size])?;
             let total_read = offset + read;
-            buf.truncate(total_read);
 
-            let is_final = if total_read < chunk_size {
-                true
+            let is_final = if total_read > chunk_size {
+                pending_byte = Some(buf[chunk_size]);
+                buf.truncate(chunk_size);
+                false
             } else {
-                match read_one_byte(input)? {
-                    Some(next) => {
-                        pending_byte = Some(next);
-                        false
-                    }
-                    None => true,
-                }
+                buf.truncate(total_read);
+                true
             };
 
             let idx = chunk_index;
@@ -428,52 +452,31 @@ fn seal_chunks<R: Read, W: Write>(
             }
         }
 
-        let results: Vec<Result<()>> = {
-            #[cfg(feature = "parallel")]
-            if allow_parallel && batch.len() >= PARALLEL_MIN_CHUNKS {
-                batch
-                    .par_iter_mut()
-                    .map(|(idx, is_final, buf)| {
-                        let nonce = build_chunk_nonce(*idx, *is_final);
-                        let chunk_aad = build_chunk_aad(header_hash, *idx, *is_final);
-                        aead.seal_in_place(&nonce, &chunk_aad, buf)
-                    })
-                    .collect()
-            } else {
-                batch
-                    .iter_mut()
-                    .map(|(idx, is_final, buf)| {
-                        let nonce = build_chunk_nonce(*idx, *is_final);
-                        let chunk_aad = build_chunk_aad(header_hash, *idx, *is_final);
-                        aead.seal_in_place(&nonce, &chunk_aad, buf)
-                    })
-                    .collect()
-            }
-            #[cfg(not(feature = "parallel"))]
-            {
-                batch
-                    .iter_mut()
-                    .map(|(idx, is_final, buf)| {
-                        let nonce = build_chunk_nonce(*idx, *is_final);
-                        let chunk_aad = build_chunk_aad(header_hash, *idx, *is_final);
-                        aead.seal_in_place(&nonce, &chunk_aad, buf)
-                    })
-                    .collect()
-            }
+        let seal_one = |(idx, is_final, buf): &mut (u64, bool, Zeroizing<Vec<u8>>)| -> Result<()> {
+            let nonce = build_chunk_nonce(*idx, *is_final);
+            let chunk_aad = build_chunk_aad(header_hash, *idx, *is_final);
+            aead.seal_in_place(&nonce, &chunk_aad, buf)
         };
 
-        for res in results {
-            res?;
+        #[cfg(feature = "parallel")]
+        if allow_parallel && batch.len() >= min_parallel_chunks {
+            batch.par_iter_mut().try_for_each(seal_one)?;
+        } else {
+            batch.iter_mut().try_for_each(seal_one)?;
+        }
+        #[cfg(not(feature = "parallel"))]
+        {
+            batch.iter_mut().try_for_each(seal_one)?;
         }
 
-        for (_, _, buf) in &mut batch {
+        for (_, _, buf) in batch.drain(..) {
             let pt_len = u64::try_from(buf.len().saturating_sub(AEAD_TAG_LEN)).unwrap_or(0);
-            output.write_all(buf)?;
-            buf.zeroize();
+            output.write_all(&buf)?;
             if pt_len > 0 {
                 total_written = total_written.saturating_add(pt_len);
                 emit_progress(progress, ProgressEvent::Bytes(total_written));
             }
+            free_pool.push(buf);
         }
 
         if reached_eof {
@@ -489,7 +492,7 @@ pub(crate) fn parse_vcrypt_header<R: Read>(
     limits: &OpenLimits,
 ) -> Result<ParsedHeader> {
     limits.validate()?;
-    let mut header_prefix = Vec::with_capacity(256);
+    let mut header_prefix = Vec::with_capacity(2048);
 
     let mut fixed = [0u8; 40];
     read_exact_checked(
@@ -521,7 +524,7 @@ pub(crate) fn parse_vcrypt_header<R: Read>(
     }
     let has_metadata = (flags & FLAG_HAS_PUBLIC_METADATA) != 0;
 
-    let cipher = validate_open_cipher(CipherId::from_u8(fixed[13])?)?;
+    let cipher = CipherId::from_u8(fixed[13])?;
     let chunk_size_exp = fixed[14];
     if !(MIN_CHUNK_SIZE_EXP..=MAX_CHUNK_SIZE_EXP).contains(&chunk_size_exp) {
         return Err(Error::new(
@@ -867,19 +870,25 @@ fn open_chunks<R: Read, W: Write>(
     progress: &mut Option<&mut dyn FnMut(ProgressEvent)>,
 ) -> Result<()> {
     let enc_chunk_cap = chunk_size + AEAD_TAG_LEN;
+    let threads = limits.effective_threads();
     let allow_parallel = cfg!(feature = "parallel")
         && known_ciphertext_bytes.is_none_or(|n| n >= PARALLEL_THRESHOLD_BYTES)
-        && limits.effective_threads() > 1;
+        && threads > 1;
     let max_batch_chunks = if allow_parallel {
-        (limits.max_in_flight_bytes / enc_chunk_cap)
-            .clamp(1, limits.effective_threads().saturating_mul(2))
+        (limits.max_in_flight_bytes / enc_chunk_cap).clamp(1, threads.saturating_mul(4))
     } else {
         1
+    };
+    let min_parallel_chunks = if chunk_size >= 1_048_576 {
+        2
+    } else {
+        PARALLEL_MIN_CHUNKS
     };
 
     let mut pending_byte: Option<u8> = None;
     let mut chunk_index: u64 = 0;
     let mut total_plaintext: u64 = 0;
+    let mut free_pool: Vec<Zeroizing<Vec<u8>>> = Vec::with_capacity(max_batch_chunks);
     let mut batch: Vec<(u64, bool, Zeroizing<Vec<u8>>)> = Vec::with_capacity(max_batch_chunks);
 
     loop {
@@ -887,6 +896,7 @@ fn open_chunks<R: Read, W: Write>(
         let (reached_eof, pending_err) = read_encrypted_chunk_batch(
             input,
             &mut batch,
+            &mut free_pool,
             max_batch_chunks,
             enc_chunk_cap,
             &mut pending_byte,
@@ -895,26 +905,43 @@ fn open_chunks<R: Read, W: Write>(
             limits,
         )?;
 
-        if batch.is_empty() && reached_eof {
-            if let Some(err) = pending_err {
-                return Err(err);
+        if let Some(err) = pending_err {
+            if err.code() != ErrorCode::TrailingData
+                && let Some((last_idx, last_is_final, last_buf)) = batch.last_mut()
+                && !*last_is_final
+            {
+                let final_nonce = build_chunk_nonce(*last_idx, true);
+                let final_aad = build_chunk_aad(header_hash, *last_idx, true);
+                if aead
+                    .open_in_place(&final_nonce, &final_aad, last_buf)
+                    .is_ok()
+                {
+                    zeroize_batch(&mut batch);
+                    return Err(Error::new(
+                        ErrorCode::TrailingData,
+                        "trailing data after authenticated final chunk",
+                    ));
+                }
             }
+            zeroize_batch(&mut batch);
+            return Err(err);
+        }
+
+        if batch.is_empty() && reached_eof {
             break;
         }
 
         decrypt_and_write_batch(
             &mut batch,
+            &mut free_pool,
             output,
             aead,
             header_hash,
             allow_parallel,
+            min_parallel_chunks,
             total_plaintext,
             progress,
         )?;
-
-        if let Some(err) = pending_err {
-            return Err(err);
-        }
 
         if reached_eof {
             break;
@@ -924,10 +951,18 @@ fn open_chunks<R: Read, W: Write>(
     Ok(())
 }
 
+fn zeroize_batch(batch: &mut Vec<(u64, bool, Zeroizing<Vec<u8>>)>) {
+    for (_, _, buf) in batch.iter_mut() {
+        buf.zeroize();
+    }
+    batch.clear();
+}
+
 #[allow(clippy::too_many_arguments)]
 fn read_encrypted_chunk_batch<R: Read>(
     input: &mut R,
     batch: &mut Vec<(u64, bool, Zeroizing<Vec<u8>>)>,
+    free_pool: &mut Vec<Zeroizing<Vec<u8>>>,
     max_batch_chunks: usize,
     enc_chunk_cap: usize,
     pending_byte: &mut Option<u8>,
@@ -937,16 +972,19 @@ fn read_encrypted_chunk_batch<R: Read>(
 ) -> Result<(bool, Option<Error>)> {
     batch.clear();
     while batch.len() < max_batch_chunks {
-        let mut buf = Zeroizing::new(Vec::with_capacity(enc_chunk_cap));
-        buf.resize(enc_chunk_cap, 0);
+        let mut buf = free_pool
+            .pop()
+            .unwrap_or_else(|| Zeroizing::new(vec![0u8; enc_chunk_cap + 1]));
+        if buf.len() <= enc_chunk_cap {
+            buf.resize(enc_chunk_cap + 1, 0);
+        }
         let mut offset = 0usize;
         if let Some(b) = pending_byte.take() {
             buf[0] = b;
             offset = 1;
         }
-        let read = read_up_to(input, &mut buf[offset..])?;
+        let read = read_up_to(input, &mut buf[offset..=enc_chunk_cap])?;
         let total_read = offset + read;
-        buf.truncate(total_read);
 
         if total_read == 0 {
             if *chunk_index == 0 {
@@ -969,7 +1007,8 @@ fn read_encrypted_chunk_batch<R: Read>(
             };
         }
 
-        let pt_len = total_read - AEAD_TAG_LEN;
+        let effective_len = total_read.min(enc_chunk_cap);
+        let pt_len = effective_len - AEAD_TAG_LEN;
         if *chunk_index > 0 && pt_len == 0 {
             let err = Error::new(
                 ErrorCode::InvalidHeader,
@@ -991,27 +1030,13 @@ fn read_encrypted_chunk_batch<R: Read>(
             ));
         }
 
-        let is_final = if total_read < enc_chunk_cap {
-            if read_one_byte(input)?.is_some() {
-                let err = Error::new(
-                    ErrorCode::TrailingData,
-                    "unexpected trailing bytes after short final chunk",
-                );
-                return if batch.is_empty() {
-                    Err(err)
-                } else {
-                    Ok((true, Some(err)))
-                };
-            }
-            true
+        let is_final = if total_read > enc_chunk_cap {
+            *pending_byte = Some(buf[enc_chunk_cap]);
+            buf.truncate(enc_chunk_cap);
+            false
         } else {
-            match read_one_byte(input)? {
-                Some(next) => {
-                    *pending_byte = Some(next);
-                    false
-                }
-                None => true,
-            }
+            buf.truncate(total_read);
+            true
         };
 
         let idx = *chunk_index;
@@ -1027,12 +1052,15 @@ fn read_encrypted_chunk_batch<R: Read>(
     Ok((false, None))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decrypt_and_write_batch<W: Write>(
-    batch: &mut [(u64, bool, Zeroizing<Vec<u8>>)],
+    batch: &mut Vec<(u64, bool, Zeroizing<Vec<u8>>)>,
+    free_pool: &mut Vec<Zeroizing<Vec<u8>>>,
     output: &mut W,
     aead: &AeadCipher,
     header_hash: &[u8; 32],
     allow_parallel: bool,
+    min_parallel_chunks: usize,
     total_plaintext: u64,
     progress: &mut Option<&mut dyn FnMut(ProgressEvent)>,
 ) -> Result<()> {
@@ -1042,7 +1070,6 @@ fn decrypt_and_write_batch<W: Write>(
         match aead.open_in_place(&nonce, &chunk_aad, buf) {
             Ok(()) => Ok(()),
             Err(err) => {
-                #[cfg(not(feature = "fips"))]
                 if !*is_final {
                     let final_nonce = build_chunk_nonce(*idx, true);
                     let final_aad = build_chunk_aad(header_hash, *idx, true);
@@ -1058,27 +1085,23 @@ fn decrypt_and_write_batch<W: Write>(
         }
     };
 
-    let results: Vec<Result<()>> = {
+    let status = {
         #[cfg(feature = "parallel")]
-        if allow_parallel && batch.len() >= PARALLEL_MIN_CHUNKS {
-            batch.par_iter_mut().map(open_one).collect()
+        if allow_parallel && batch.len() >= min_parallel_chunks {
+            batch.par_iter_mut().try_for_each(open_one)
         } else {
-            batch.iter_mut().map(open_one).collect()
+            batch.iter_mut().try_for_each(open_one)
         }
         #[cfg(not(feature = "parallel"))]
         {
-            let _ = allow_parallel;
-            batch.iter_mut().map(open_one).collect()
+            let _ = (allow_parallel, min_parallel_chunks);
+            batch.iter_mut().try_for_each(open_one)
         }
     };
 
-    for res in results {
-        if let Err(err) = res {
-            for (_, _, buf) in batch.iter_mut() {
-                buf.zeroize();
-            }
-            return Err(err);
-        }
+    if let Err(err) = status {
+        zeroize_batch(batch);
+        return Err(err);
     }
 
     let mut written_so_far: u64 = total_plaintext
@@ -1086,14 +1109,15 @@ fn decrypt_and_write_batch<W: Write>(
             .iter()
             .map(|(_, _, b)| u64::try_from(b.len()).unwrap_or(0))
             .sum::<u64>();
-    for (_, _, buf) in batch.iter_mut() {
-        output.write_all(buf)?;
+    for (_, _, mut buf) in batch.drain(..) {
+        output.write_all(&buf)?;
         let len = u64::try_from(buf.len()).unwrap_or(0);
         buf.zeroize();
         if len > 0 {
             written_so_far = written_so_far.saturating_add(len);
             emit_progress(progress, ProgressEvent::Bytes(written_so_far));
         }
+        free_pool.push(buf);
     }
     Ok(())
 }
@@ -1109,6 +1133,7 @@ fn assess_slots(slots: &[ParsedSlot]) -> (PqcAssessment, Vec<String>, Vec<SlotSu
         let mut stanza_type = None;
         let mut key_id = None;
         let mut note = None;
+        let mut advisory_pq_safe = false;
 
         match slot.kind {
             SlotKind::AgeMlKem768X25519
@@ -1117,9 +1142,11 @@ fn assess_slots(slots: &[ParsedSlot]) -> (PqcAssessment, Vec<String>, Vec<SlotSu
             | SlotKind::PassphrasePbkdf2Sha256
             | SlotKind::Fido2HmacSecret => {
                 saw_pq = true;
+                advisory_pq_safe = (slot.flags & 0x0001) != 0;
             }
             SlotKind::RecoveryKeyV1 => {
                 saw_pq = true;
+                advisory_pq_safe = (slot.flags & 0x0001) != 0;
                 if slot.body.len() >= 8 {
                     let mut id = [0u8; 8];
                     id.copy_from_slice(&slot.body[..8]);
@@ -1132,9 +1159,13 @@ fn assess_slots(slots: &[ParsedSlot]) -> (PqcAssessment, Vec<String>, Vec<SlotSu
             }
             SlotKind::YubiKeyPivTagV2 => {
                 note = Some("c2sp.org/age TagV2/plugin stanza wraps a 128-bit stanza key");
-                if let Some(st) = peek_stanza_type(&slot.body) {
+                if let Ok((stanza, _)) = decode_age_stanza_slot(&slot.body) {
+                    let st = stanza.r#type;
                     match st.as_str() {
-                        "mlkem768p256tagv2" | "mlkem768p256tag" => saw_pq = true,
+                        "mlkem768p256tagv2" | "mlkem768p256tag" => {
+                            saw_pq = true;
+                            advisory_pq_safe = (slot.flags & 0x0001) != 0;
+                        }
                         "p256tagv2" | "p256tag" | "piv-p256" => {
                             saw_classical = true;
                             classical_kinds.push(st.clone());
@@ -1153,7 +1184,7 @@ fn assess_slots(slots: &[ParsedSlot]) -> (PqcAssessment, Vec<String>, Vec<SlotSu
 
         summaries.push(SlotSummary {
             slot_kind: slot.kind,
-            advisory_pq_safe: (slot.flags & 0x0001) != 0,
+            advisory_pq_safe,
             body_len: slot.body.len(),
             stanza_type,
             key_id,
@@ -1174,16 +1205,6 @@ fn assess_slots(slots: &[ParsedSlot]) -> (PqcAssessment, Vec<String>, Vec<SlotSu
     };
 
     (assessment, classical_kinds, summaries)
-}
-
-fn peek_stanza_type(body: &[u8]) -> Option<String> {
-    let type_len = usize::from(*body.first()?);
-    if type_len == 0 || body.len() < 1 + type_len {
-        return None;
-    }
-    std::str::from_utf8(&body[1..=type_len])
-        .ok()
-        .map(str::to_owned)
 }
 
 fn random_file_id() -> Result<[u8; 16]> {
@@ -1235,18 +1256,6 @@ fn read_up_to<R: Read>(input: &mut R, buf: &mut [u8]) -> io::Result<usize> {
         }
     }
     Ok(pos)
-}
-
-fn read_one_byte<R: Read>(input: &mut R) -> io::Result<Option<u8>> {
-    let mut byte = [0u8; 1];
-    loop {
-        match input.read(&mut byte) {
-            Ok(0) => return Ok(None),
-            Ok(_) => return Ok(Some(byte[0])),
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-            Err(err) => return Err(err),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1312,6 +1321,7 @@ mod tests {
                 chunk_size_bytes,
                 public_metadata,
                 pqc: PqcPolicy::default(),
+                limits: None,
                 known_total_bytes: Some(u64::try_from(plaintext.len()).unwrap()),
                 cancel: None,
                 progress: None,
@@ -1326,6 +1336,8 @@ mod tests {
         (ct, parsed, payload_key)
     }
 
+    // Unit test (case 1 & 3: exercises `#[cfg(test)]` deterministic seal helper not exposed in
+    // public API to verify byte-for-byte parity with canonical multi-chunk disk fixtures).
     #[test]
     fn canonical_parallel_vectors_match_disk_bytes() {
         let rk = RecoveryKey::from_bytes([0x11u8; 32]);
@@ -1364,6 +1376,8 @@ mod tests {
         assert_eq!(ct_big_aes, disk_big_aes);
     }
 
+    // Unit test (case 1: exercises internal `serialize_header_prefix`, `parse_vcrypt_header`,
+    // and deterministic sealing to verify slot AAD independence across slot reordering/removal).
     #[test]
     fn slot_aad_omits_slot_index_for_rekey() {
         let rk = RecoveryKey::from_bytes([0x11u8; 32]);
@@ -1440,6 +1454,8 @@ mod tests {
         assert!(unwrapped_dek.ct_eq(&KeyBytes::new([0xA7u8; 32])));
     }
 
+    // Unit test (case 1 & 3: exercises internal framing and AEAD boundary errors via
+    // deterministic sealing and internal chunk-crafting helpers).
     #[test]
     fn trailing_garbage_and_spurious_final_chunk_framing() {
         let rk = RecoveryKey::from_bytes([0x11u8; 32]);

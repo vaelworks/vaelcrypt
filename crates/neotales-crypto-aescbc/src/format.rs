@@ -266,7 +266,7 @@ impl EncryptOptions {
                 "plaintext exceeds maximum configured input size",
             ));
         }
-        if metadata_len > self.max_metadata_bytes || metadata_len > DEFAULT_MAX_METADATA_BYTES {
+        if metadata_len > self.max_metadata_bytes {
             return Err(Error::new(
                 ErrorCode::LimitExceeded,
                 "metadata exceeds maximum configured size",

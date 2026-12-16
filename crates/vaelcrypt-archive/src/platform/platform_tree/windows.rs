@@ -629,7 +629,11 @@ fn volume_guid(file: &File, require_root: bool) -> io::Result<[u16; VOLUME_ROOT_
 
 /// A verified confinement to a fixed local non-NTFS volume.
 #[cfg(feature = "experimental-library-output")]
-pub struct WindowsLibraryVolume {
+#[allow(
+    dead_code,
+    reason = "Windows platform-tree review helper retained for future Windows acceptance"
+)]
+pub(crate) struct WindowsLibraryVolume {
     _root: File,
     guid: [u16; VOLUME_ROOT_LEN],
     location: ReviewedWindowsPath,
@@ -642,7 +646,7 @@ impl WindowsLibraryVolume {
     /// # Errors
     ///
     /// Returns [`io::Error`] if handle identity checks fail.
-    pub fn same_as(&self, current: &Self) -> io::Result<bool> {
+    pub(crate) fn same_as(&self, current: &Self) -> io::Result<bool> {
         if self.guid != current.guid {
             return Ok(false);
         }
@@ -657,7 +661,7 @@ impl WindowsLibraryVolume {
     /// # Errors
     ///
     /// Returns [`io::Error`] if volume or object identity cannot be queried.
-    pub fn matches_obstruction(
+    pub(crate) fn matches_obstruction(
         &self,
         parent: &File,
         name: &std::ffi::OsStr,
@@ -689,7 +693,7 @@ impl WindowsLibraryVolume {
     /// # Errors
     ///
     /// Returns [`io::Error`] if the volume GUID cannot be queried.
-    pub fn contains(&self, file: &File) -> io::Result<bool> {
+    pub(crate) fn contains(&self, file: &File) -> io::Result<bool> {
         Ok(self.guid == volume_guid(file, false)?)
     }
 }
@@ -703,11 +707,12 @@ impl WindowsLibraryVolume {
 /// if the volume or path cannot be attested.
 #[cfg(feature = "experimental-library-output")]
 #[allow(
+    dead_code,
     unsafe_code,
     clippy::cast_possible_truncation,
     reason = "GetVolumeInformationByHandleW buffer size fits in u32"
 )]
-pub fn review_windows_library_volume(path: &Path) -> Result<WindowsLibraryVolume> {
+pub(crate) fn review_windows_library_volume(path: &Path) -> Result<WindowsLibraryVolume> {
     use windows_sys::Win32::{
         Storage::FileSystem::{GetDriveTypeW, GetVolumeInformationByHandleW},
         System::WindowsProgramming::DRIVE_FIXED,
@@ -756,7 +761,12 @@ pub fn review_windows_library_volume(path: &Path) -> Result<WindowsLibraryVolume
 
 /// Result of a read-only native review.
 #[cfg(feature = "experimental-library-output")]
-pub enum ReviewedWindowsPath {
+#[allow(
+    dead_code,
+    reason = "Windows platform-tree review helper retained for future Windows acceptance"
+)]
+#[non_exhaustive]
+pub(crate) enum ReviewedWindowsPath {
     /// The requested directory was opened without following reparse points.
     Directory(File),
     /// A single missing edge, relative to the last opened directory.
@@ -784,7 +794,11 @@ pub enum ReviewedWindowsPath {
 /// Returns [`ErrorCode::ArchiveDestination`], [`ErrorCode::ArchiveUnsupported`], or
 /// [`ErrorCode::Io`] if path traversal or inspection fails.
 #[cfg(feature = "experimental-library-output")]
-pub fn review_windows_path(path: &Path) -> Result<ReviewedWindowsPath> {
+#[allow(
+    dead_code,
+    reason = "Windows platform-tree review helper retained for future Windows acceptance"
+)]
+pub(crate) fn review_windows_path(path: &Path) -> Result<ReviewedWindowsPath> {
     const ACCESS: u32 = INSPECT | FILE_TRAVERSE | FILE_LIST_DIRECTORY;
     const REVIEW_SHARE: u32 = SHARE | FILE_SHARE_DELETE;
     let (root, parts) = open_drive(path, ACCESS, REVIEW_SHARE)?;
@@ -928,7 +942,7 @@ pub(super) fn id(file: &File) -> io::Result<Id> {
 ///
 /// Returns [`io::Error`] if `GetFileInformationByHandleEx` fails.
 #[cfg(feature = "experimental-library-output")]
-pub fn windows_file_identity(file: &File) -> io::Result<(u64, [u8; 16])> {
+pub(crate) fn windows_file_identity(file: &File) -> io::Result<(u64, [u8; 16])> {
     let Id(volume, id) = id(file)?;
     Ok((volume, id))
 }

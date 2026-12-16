@@ -707,6 +707,8 @@ const fn file_mode(_metadata: &fs::Metadata) -> u32 {
 mod tests {
     use super::*;
 
+    // Unit test rationale (code-ergonomics.md case 1 & 3): tests exact byte-count enforcement
+    // (early EOF and excess bytes) on the crate-private `ExactReader` adapter.
     #[test]
     fn exact_input_rejects_both_extra_bytes_and_early_eof() {
         for (file, remaining, expected) in [
