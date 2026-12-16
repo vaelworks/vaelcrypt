@@ -33,11 +33,66 @@ fn all_shells_generate_cleanly_and_powershell_avoids_invoke_expression() {
             script.contains("__complete"),
             "{shell} script should invoke __complete"
         );
+        assert!(
+            !script.contains("self-cmd"),
+            "{shell} script leaked `self-cmd`"
+        );
+        assert!(
+            script.contains("self"),
+            "{shell} script missing `self` subcommand"
+        );
+        for required in [
+            "encrypt",
+            "decrypt",
+            "inspect",
+            "export-age",
+            "archive",
+            "extract",
+            "zip",
+            "key",
+            "list",
+            "group",
+            "completion",
+            "theme",
+        ] {
+            assert!(
+                script.contains(required),
+                "{shell} completion missing `{required}`"
+            );
+        }
+        let flag_prefix = if shell == "fish" { "-l " } else { "--" };
+        for flag in [
+            "text",
+            "background",
+            "json",
+            "preview",
+            "quiet",
+            "no-progress",
+            "db",
+            "pqc-only",
+            "no-pq-warn",
+        ] {
+            let expected = format!("{flag_prefix}{flag}");
+            assert!(
+                script.contains(&expected),
+                "{shell} completion missing `{expected}`"
+            );
+        }
         if shell == "powershell" {
             assert!(script.contains("Register-ArgumentCompleter"));
             assert!(!script.contains("Invoke-Expression"));
             assert!(!script.contains(" iex "));
             assert!(!script.contains("\niex "));
+        }
+        if shell == "nushell" {
+            assert!(script.contains("get -o"));
+            assert!(!script.contains("get -i"));
+        }
+        if shell == "fish" {
+            assert!(script.contains("__fish_seen_subcommand_from"));
+            assert!(script.contains("__vcrypt_pos_eq 2"));
+            assert!(script.contains("__vcrypt_pos_ge 3"));
+            assert!(!script.contains("complete -c vcrypt -s f -l format"));
         }
         if shell == "bash" && Command::new("bash").arg("--version").output().is_ok() {
             let mut child = Command::new("bash")
@@ -177,4 +232,29 @@ fn internal_complete_returns_readonly_candidates_and_never_creates_missing_db() 
         String::from_utf8(kinds.stdout).unwrap(),
         "age\nssh-ed25519\n"
     );
+
+    // Path with spaces for --db works safely.
+    let spaced_dir = tmp.path().join("dir with spaces");
+    fs::create_dir_all(&spaced_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&spaced_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let spaced_db = spaced_dir.join("spaced keybook.sqlite3");
+    let spaced_db_str = spaced_db.to_str().unwrap();
+    assert!(
+        run_vcrypt(
+            &home,
+            &["--db", spaced_db_str, "key", "add", "zoe", &pubkey]
+        )
+        .status
+        .success()
+    );
+    let spaced_contacts = run_vcrypt(
+        &home,
+        &["__complete", "contacts", "--db", spaced_db_str, "--", "z"],
+    );
+    assert!(spaced_contacts.status.success());
+    assert_eq!(String::from_utf8(spaced_contacts.stdout).unwrap(), "zoe\n");
 }

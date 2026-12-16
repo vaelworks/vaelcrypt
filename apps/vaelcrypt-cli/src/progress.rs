@@ -92,7 +92,6 @@ impl ProgressTracker {
                 } else {
                     let first_unknown = self.mode != RenderMode::UnknownBytes;
                     let pb = self.ensure_bar(RenderMode::UnknownBytes, None);
-                    pb.set_message("Streaming payload…");
                     pb.set_position(bytes);
                     if first_unknown {
                         pb.force_draw();
@@ -185,9 +184,10 @@ fn build_style(theme: TerminalTheme, mode: RenderMode) -> ProgressStyle {
         RenderMode::UnknownBytes => {
             let template = match accent {
                 Some((r, g, b)) => format!(
-                    "\x1b[38;2;{r};{g};{b}m{{spinner}}\x1b[39m {{msg}}  {{binary_bytes}}  {{binary_bytes_per_sec}}"
+                    "\x1b[38;2;{r};{g};{b}m{{spinner}}\x1b[39m Streaming payload…  {{binary_bytes}}  {{binary_bytes_per_sec}}"
                 ),
-                None => "{spinner} {msg}  {binary_bytes}  {binary_bytes_per_sec}".to_owned(),
+                None => "{spinner} Streaming payload…  {binary_bytes}  {binary_bytes_per_sec}"
+                    .to_owned(),
             };
             ProgressStyle::with_template(&template)
                 .unwrap_or_else(|_| ProgressStyle::default_spinner())

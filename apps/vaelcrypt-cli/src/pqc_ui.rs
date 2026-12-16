@@ -99,6 +99,31 @@ fn parse_age_warnings(raw: &str) -> Result<bool> {
     }
 }
 
+fn classical_seal_warning_msg(kinds: &str) -> String {
+    format!(
+        "encrypting to classical recipient(s) ({kinds}); files may be decrypted by a future quantum computer (harvest-now-decrypt-later). Generate a post-quantum key with 'vcrypt key generate age' (age1pq1...), or suppress with --no-pq-warn / --quiet / VCRYPT_PQC_WARNINGS=off."
+    )
+}
+
+fn emit_assessment_note(style: TerminalStyle, assessment: PqcAssessment, kinds: &[String]) {
+    let joined = if kinds.is_empty() {
+        "classical".to_owned()
+    } else {
+        kinds.join(", ")
+    };
+    let msg = match assessment {
+        PqcAssessment::PostQuantum => return,
+        PqcAssessment::ClassicalOnly => format!(
+            "input was encrypted without post-quantum protection ({joined}); re-encrypt with an age1pq1... key for long-term confidentiality."
+        ),
+        PqcAssessment::MixedClassical => format!(
+            "input includes classical recipient(s) ({joined}) that do not protect against harvest-now-decrypt-later quantum attacks; re-encrypt without classical recipients for post-quantum confidentiality."
+        ),
+        _ => "input contains unrecognized slot or stanza type(s); post-quantum protection could not be verified.".to_owned(),
+    };
+    style.advisory("note:", &msg);
+}
+
 /// Emits a classical-recipient `warning:` to stderr when present and permitted by `policy`.
 pub(crate) fn emit_seal_warning(
     style: TerminalStyle,
@@ -108,16 +133,19 @@ pub(crate) fn emit_seal_warning(
     if policy.emit_warnings
         && let Some(warn) = warning
     {
-        style.advisory("warning:", &warn.message);
+        let joined = if warn.kinds().is_empty() {
+            "classical".to_owned()
+        } else {
+            warn.kinds().join(", ")
+        };
+        style.advisory("warning:", &classical_seal_warning_msg(&joined));
     }
 }
 
-/// Emits a classical-only `note:` to stderr when present and permitted by `policy`.
+/// Emits a classical / unknown-slot `note:` to stderr when present and permitted by `policy`.
 pub(crate) fn emit_open_advisory(style: TerminalStyle, policy: PqcPolicy, advisory: &PqcAdvisory) {
-    if policy.emit_warnings
-        && let Some(msg) = &advisory.message
-    {
-        style.advisory("note:", msg);
+    if policy.emit_warnings {
+        emit_assessment_note(style, advisory.assessment(), advisory.kinds());
     }
 }
 
@@ -140,25 +168,22 @@ pub(crate) fn enforce_or_warn_recipient(
         ));
     }
     if policy.emit_warnings {
-        let msg = format!(
-            "encrypting to classical recipient(s) ({kind}); files may be decrypted by a future quantum computer (harvest-now-decrypt-later). Generate a post-quantum key with 'vcrypt key generate age' (age1pq1...), or suppress with --no-pq-warn / --quiet / VCRYPT_PQC_WARNINGS=off."
-        );
-        style.advisory("warning:", &msg);
+        style.advisory("warning:", &classical_seal_warning_msg(kind));
     }
     Ok(())
 }
 
-/// Emits the classical-only `note:` to stderr during `vcrypt inspect` if applicable.
+/// Emits a post-quantum advisory `note:` to stderr during `vcrypt inspect` for any non-PQ container.
 pub(crate) fn emit_inspect_advisory(
     style: TerminalStyle,
     policy: PqcPolicy,
     assessment: PqcAssessment,
     slots: &[SlotSummary],
 ) {
-    if !policy.emit_warnings || assessment != PqcAssessment::ClassicalOnly {
+    if !policy.emit_warnings || assessment == PqcAssessment::PostQuantum {
         return;
     }
-    let mut kinds: Vec<&str> = Vec::new();
+    let mut kinds: Vec<String> = Vec::new();
     for slot in slots {
         if !slot.advisory_pq_safe {
             let label = match slot.slot_kind {
@@ -166,19 +191,13 @@ pub(crate) fn emit_inspect_advisory(
                 SlotKind::SshEd25519 => "ssh-ed25519",
                 SlotKind::SshRsa => "ssh-rsa",
                 SlotKind::YubiKeyPivTagV2 => slot.stanza_type.as_deref().unwrap_or("p256tagv2"),
+                SlotKind::Unknown(_) => continue,
                 _ => slot.slot_kind.as_str(),
             };
-            if !kinds.contains(&label) {
-                kinds.push(label);
+            if !kinds.iter().any(|existing| existing == label) {
+                kinds.push(label.to_owned());
             }
         }
     }
-    if kinds.is_empty() {
-        kinds.push("classical");
-    }
-    let joined = kinds.join(", ");
-    let msg = format!(
-        "input was encrypted without post-quantum protection ({joined}); re-encrypt with an age1pq1... key for long-term confidentiality."
-    );
-    style.advisory("note:", &msg);
+    emit_assessment_note(style, assessment, &kinds);
 }

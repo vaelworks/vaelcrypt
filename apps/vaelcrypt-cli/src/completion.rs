@@ -9,14 +9,15 @@ use std::{
     path::Path,
 };
 
-use clap::Command;
+use clap::{Arg, Command};
 use vaelcrypt::{CompletionTarget, completion_candidates_readonly};
 
 use crate::cli::{CompleteTargetArg, CompletionArgs, InternalCompleteArgs, ShellArg, build_cli};
 
 /// Prints the ready-to-source completion script for `args.shell` to stdout.
 pub(crate) fn run_generate(args: &CompletionArgs) -> io::Result<()> {
-    let cmd = build_cli();
+    let mut cmd = build_cli();
+    cmd.build();
     let script = generate_script(&cmd, args.shell);
     let mut stdout = io::stdout().lock();
     stdout.write_all(script.as_bytes())
@@ -61,30 +62,67 @@ pub(crate) fn run_internal(db: Option<&Path>, args: &InternalCompleteArgs) -> io
     Ok(())
 }
 
+struct ArgMeta {
+    id: String,
+    short: Option<char>,
+    long: Option<String>,
+    aliases: Vec<String>,
+    takes_value: bool,
+    is_global: bool,
+}
+
+impl ArgMeta {
+    fn from_arg(arg: &Arg) -> Self {
+        let aliases = arg
+            .get_visible_aliases()
+            .map_or_default(|items| items.into_iter().map(str::to_owned).collect());
+        Self {
+            id: arg.get_id().as_str().to_owned(),
+            short: arg.get_short(),
+            long: arg.get_long().map(str::to_owned),
+            aliases,
+            takes_value: arg.get_action().takes_values(),
+            is_global: arg.is_global_set(),
+        }
+    }
+
+    fn flag_tokens(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(short) = self.short {
+            out.push(format!("-{short}"));
+        }
+        if let Some(long) = &self.long {
+            out.push(format!("--{long}"));
+        }
+        for alias in &self.aliases {
+            out.push(format!("--{alias}"));
+        }
+        out
+    }
+
+    fn is_flag(&self) -> bool {
+        self.short.is_some() || self.long.is_some()
+    }
+}
+
 struct CmdMeta {
     name: String,
     aliases: Vec<String>,
+    args: Vec<ArgMeta>,
     flags: Vec<String>,
     subs: Vec<CmdMeta>,
 }
 
 fn collect_meta(cmd: &Command) -> CmdMeta {
+    let mut args = Vec::new();
     let mut flags = Vec::new();
     for arg in cmd.get_arguments() {
         if arg.is_hide_set() {
             continue;
         }
-        if let Some(short) = arg.get_short() {
-            flags.push(format!("-{short}"));
-        }
-        if let Some(long) = arg.get_long() {
-            flags.push(format!("--{long}"));
-        }
-        if let Some(aliases) = arg.get_visible_aliases() {
-            for alias in aliases {
-                flags.push(format!("--{alias}"));
-            }
-        }
+        let arg_meta = ArgMeta::from_arg(arg);
+        flags.extend(arg_meta.flag_tokens());
+        args.push(arg_meta);
     }
     let subs = cmd
         .get_subcommands()
@@ -95,6 +133,7 @@ fn collect_meta(cmd: &Command) -> CmdMeta {
     CmdMeta {
         name: cmd.get_name().to_owned(),
         aliases,
+        args,
         flags,
         subs,
     }
@@ -109,8 +148,8 @@ fn top_commands_words(meta: &CmdMeta) -> String {
     words.join(" ")
 }
 
-fn subcommand_words(meta: &CmdMeta, name: &str) -> String {
-    let Some(sub) = meta.subs.iter().find(|s| s.name == name) else {
+fn subcommand_words(meta: &CmdMeta, path: &[&str]) -> String {
+    let Some(sub) = find_sub(meta, path) else {
         return String::new();
     };
     let mut words = Vec::new();
@@ -121,19 +160,41 @@ fn subcommand_words(meta: &CmdMeta, name: &str) -> String {
     words.join(" ")
 }
 
-fn subcommand_flags(meta: &CmdMeta, path: &[&str]) -> String {
+fn find_sub<'a>(meta: &'a CmdMeta, path: &[&str]) -> Option<&'a CmdMeta> {
     let mut current = meta;
     for segment in path {
-        let Some(next) = current.subs.iter().find(|s| s.name == *segment) else {
-            return String::new();
-        };
-        current = next;
+        current = current.subs.iter().find(|s| s.name == *segment)?;
     }
+    Some(current)
+}
+
+fn subcommand_flags(meta: &CmdMeta, path: &[&str]) -> String {
+    let Some(current) = find_sub(meta, path) else {
+        return String::new();
+    };
     let mut all = current.flags.clone();
     all.extend(meta.flags.iter().cloned());
     all.sort();
     all.dedup();
     all.join(" ")
+}
+
+fn collect_value_flags(meta: &CmdMeta) -> Vec<String> {
+    fn walk(cmd: &CmdMeta, out: &mut Vec<String>) {
+        for arg in &cmd.args {
+            if arg.is_flag() && arg.takes_value {
+                out.extend(arg.flag_tokens());
+            }
+        }
+        for sub in &cmd.subs {
+            walk(sub, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(meta, &mut out);
+    out.sort();
+    out.dedup();
+    out
 }
 
 fn possible_values_for(cmd: &Command, arg_id: &str) -> Vec<String> {
@@ -189,14 +250,14 @@ fn generate_bash(
 ) -> String {
     let top_cmds = top_commands_words(meta);
     let root_flags = meta.flags.join(" ");
-    let key_subs = subcommand_words(meta, "key");
-    let list_subs = subcommand_words(meta, "list");
-    let zip_subs = subcommand_words(meta, "zip");
-    let theme_subs = subcommand_words(meta, "theme");
-    let theme_set_subs = meta.subs.iter().find(|s| s.name == "theme").map_or_else(
-        || "plain light dark custom".to_owned(),
-        |t| subcommand_words(t, "set"),
-    );
+    let val_flags_pipe = collect_value_flags(meta).join("|");
+
+    let zip_subs = subcommand_words(meta, &["zip"]);
+    let key_subs = subcommand_words(meta, &["key"]);
+    let key_self_subs = subcommand_words(meta, &["key", "self"]);
+    let list_subs = subcommand_words(meta, &["list"]);
+    let theme_subs = subcommand_words(meta, &["theme"]);
+    let theme_set_subs = subcommand_words(meta, &["theme", "set"]);
 
     let encrypt_flags = subcommand_flags(meta, &["encrypt"]);
     let decrypt_flags = subcommand_flags(meta, &["decrypt"]);
@@ -204,7 +265,9 @@ fn generate_bash(
     let export_flags = subcommand_flags(meta, &["export-age"]);
     let archive_flags = subcommand_flags(meta, &["archive"]);
     let extract_flags = subcommand_flags(meta, &["extract"]);
+    let zip_flags = subcommand_flags(meta, &["zip"]);
     let zip_create_flags = subcommand_flags(meta, &["zip", "create"]);
+    let key_flags = subcommand_flags(meta, &["key"]);
     let key_add_flags = subcommand_flags(meta, &["key", "add"]);
     let key_show_flags = subcommand_flags(meta, &["key", "show"]);
     let key_list_flags = subcommand_flags(meta, &["key", "list"]);
@@ -214,6 +277,10 @@ fn generate_bash(
     let key_gen_flags = subcommand_flags(meta, &["key", "generate"]);
     let key_pub_flags = subcommand_flags(meta, &["key", "public"]);
     let key_self_flags = subcommand_flags(meta, &["key", "self"]);
+    let key_self_set_flags = subcommand_flags(meta, &["key", "self", "set"]);
+    let key_self_show_flags = subcommand_flags(meta, &["key", "self", "show"]);
+    let key_self_clear_flags = subcommand_flags(meta, &["key", "self", "clear"]);
+    let list_flags = subcommand_flags(meta, &["list"]);
     let list_create_flags = subcommand_flags(meta, &["list", "create"]);
     let list_add_flags = subcommand_flags(meta, &["list", "add"]);
     let list_remove_flags = subcommand_flags(meta, &["list", "remove"]);
@@ -222,6 +289,14 @@ fn generate_bash(
     let list_show_flags = subcommand_flags(meta, &["list", "show"]);
     let list_list_flags = subcommand_flags(meta, &["list", "list"]);
     let list_resolve_flags = subcommand_flags(meta, &["list", "resolve"]);
+    let completion_flags = subcommand_flags(meta, &["completion"]);
+    let theme_flags = subcommand_flags(meta, &["theme"]);
+    let theme_show_flags = subcommand_flags(meta, &["theme", "show"]);
+    let theme_set_flags = subcommand_flags(meta, &["theme", "set"]);
+    let theme_set_plain_flags = subcommand_flags(meta, &["theme", "set", "plain"]);
+    let theme_set_light_flags = subcommand_flags(meta, &["theme", "set", "light"]);
+    let theme_set_dark_flags = subcommand_flags(meta, &["theme", "set", "dark"]);
+    let theme_set_custom_flags = subcommand_flags(meta, &["theme", "set", "custom"]);
 
     format!(
         r#"# bash completion for vcrypt
@@ -267,10 +342,8 @@ _vcrypt() {{
             --db=*)
                 db_args=(--db "${{w#--db=}}")
                 ;;
-            -f|--format|--cipher|--chunk-size|--mime|-r|--to|-g|--list|--group|--recovery-key-file|-o|--output|-i|--identity|--name|--search|--key|--text|--background)
+            {val_flags_pipe})
                 expect_val=1
-                ;;
-            --*)
                 ;;
             -*)
                 ;;
@@ -302,10 +375,15 @@ _vcrypt() {{
             _vcrypt_dyn lists "$cur" "${{db_args[@]}}"
             return 0
             ;;
+        --chunk-size|--mime|--name|--search|--key|--text|--background)
+            COMPREPLY=()
+            return 0
+            ;;
     esac
 
     local cmd=""
     local sub=""
+    local sub2=""
     if (( ${{#pos[@]}} >= 1 )); then
         cmd="${{pos[0]}}"
         if [[ "$cmd" == "group" ]]; then
@@ -318,6 +396,9 @@ _vcrypt() {{
             key:ls|list:ls) sub="list" ;;
             key:rm|list:rm) sub="remove" ;;
         esac
+    fi
+    if (( ${{#pos[@]}} >= 3 )); then
+        sub2="${{pos[2]}}"
     fi
 
     if [[ -z "$cmd" ]]; then
@@ -374,7 +455,11 @@ _vcrypt() {{
             ;;
         zip)
             if [[ -z "$sub" ]]; then
-                mapfile -t COMPREPLY < <(compgen -W "{zip_subs}" -- "$cur")
+                if [[ "$cur" == -* ]]; then
+                    mapfile -t COMPREPLY < <(compgen -W "{zip_flags}" -- "$cur")
+                else
+                    mapfile -t COMPREPLY < <(compgen -W "{zip_subs}" -- "$cur")
+                fi
             elif [[ "$cur" == -* ]]; then
                 mapfile -t COMPREPLY < <(compgen -W "{zip_create_flags}" -- "$cur")
             else
@@ -383,7 +468,11 @@ _vcrypt() {{
             ;;
         key)
             if [[ -z "$sub" ]]; then
-                mapfile -t COMPREPLY < <(compgen -W "{key_subs}" -- "$cur")
+                if [[ "$cur" == -* ]]; then
+                    mapfile -t COMPREPLY < <(compgen -W "{key_flags}" -- "$cur")
+                else
+                    mapfile -t COMPREPLY < <(compgen -W "{key_subs}" -- "$cur")
+                fi
                 return 0
             fi
             if [[ "$cur" == -* ]]; then
@@ -396,7 +485,14 @@ _vcrypt() {{
                     refresh) mapfile -t COMPREPLY < <(compgen -W "{key_refresh_flags}" -- "$cur") ;;
                     generate) mapfile -t COMPREPLY < <(compgen -W "{key_gen_flags}" -- "$cur") ;;
                     public) mapfile -t COMPREPLY < <(compgen -W "{key_pub_flags}" -- "$cur") ;;
-                    self) mapfile -t COMPREPLY < <(compgen -W "{key_self_flags}" -- "$cur") ;;
+                    self)
+                        case "$sub2" in
+                            set) mapfile -t COMPREPLY < <(compgen -W "{key_self_set_flags}" -- "$cur") ;;
+                            show) mapfile -t COMPREPLY < <(compgen -W "{key_self_show_flags}" -- "$cur") ;;
+                            clear) mapfile -t COMPREPLY < <(compgen -W "{key_self_clear_flags}" -- "$cur") ;;
+                            *) mapfile -t COMPREPLY < <(compgen -W "{key_self_flags}" -- "$cur") ;;
+                        esac
+                        ;;
                 esac
                 return 0
             fi
@@ -417,14 +513,18 @@ _vcrypt() {{
                     ;;
                 self)
                     if (( ${{#pos[@]}} == 2 )); then
-                        mapfile -t COMPREPLY < <(compgen -W "set show clear" -- "$cur")
+                        mapfile -t COMPREPLY < <(compgen -W "{key_self_subs}" -- "$cur")
                     fi
                     ;;
             esac
             ;;
         list)
             if [[ -z "$sub" ]]; then
-                mapfile -t COMPREPLY < <(compgen -W "{list_subs}" -- "$cur")
+                if [[ "$cur" == -* ]]; then
+                    mapfile -t COMPREPLY < <(compgen -W "{list_flags}" -- "$cur")
+                else
+                    mapfile -t COMPREPLY < <(compgen -W "{list_subs}" -- "$cur")
+                fi
                 return 0
             fi
             if [[ "$cur" == -* ]]; then
@@ -463,15 +563,36 @@ _vcrypt() {{
             ;;
         completion)
             if [[ "$cur" == -* ]]; then
-                mapfile -t COMPREPLY < <(compgen -W "{root_flags}" -- "$cur")
+                mapfile -t COMPREPLY < <(compgen -W "{completion_flags}" -- "$cur")
             else
                 mapfile -t COMPREPLY < <(compgen -W "{shells}" -- "$cur")
             fi
             ;;
         theme)
             if [[ -z "$sub" ]]; then
-                mapfile -t COMPREPLY < <(compgen -W "{theme_subs}" -- "$cur")
-            elif [[ "$sub" == "set" && ${{#pos[@]}} -eq 2 ]]; then
+                if [[ "$cur" == -* ]]; then
+                    mapfile -t COMPREPLY < <(compgen -W "{theme_flags}" -- "$cur")
+                else
+                    mapfile -t COMPREPLY < <(compgen -W "{theme_subs}" -- "$cur")
+                fi
+                return 0
+            fi
+            if [[ "$cur" == -* ]]; then
+                case "$sub" in
+                    show) mapfile -t COMPREPLY < <(compgen -W "{theme_show_flags}" -- "$cur") ;;
+                    set)
+                        case "$sub2" in
+                            plain) mapfile -t COMPREPLY < <(compgen -W "{theme_set_plain_flags}" -- "$cur") ;;
+                            light) mapfile -t COMPREPLY < <(compgen -W "{theme_set_light_flags}" -- "$cur") ;;
+                            dark) mapfile -t COMPREPLY < <(compgen -W "{theme_set_dark_flags}" -- "$cur") ;;
+                            custom) mapfile -t COMPREPLY < <(compgen -W "{theme_set_custom_flags}" -- "$cur") ;;
+                            *) mapfile -t COMPREPLY < <(compgen -W "{theme_set_flags}" -- "$cur") ;;
+                        esac
+                        ;;
+                esac
+                return 0
+            fi
+            if [[ "$sub" == "set" && ${{#pos[@]}} -eq 2 ]]; then
                 mapfile -t COMPREPLY < <(compgen -W "{theme_set_subs}" -- "$cur")
             fi
             ;;
@@ -493,10 +614,15 @@ fn generate_zsh(
     key_kinds: &str,
 ) -> String {
     let top_cmds = top_commands_words(meta);
-    let key_subs = subcommand_words(meta, "key");
-    let list_subs = subcommand_words(meta, "list");
-    let zip_subs = subcommand_words(meta, "zip");
-    let theme_subs = subcommand_words(meta, "theme");
+    let val_flags_pipe = collect_value_flags(meta).join("|");
+
+    let zip_subs = subcommand_words(meta, &["zip"]);
+    let key_subs = subcommand_words(meta, &["key"]);
+    let key_self_subs = subcommand_words(meta, &["key", "self"]);
+    let list_subs = subcommand_words(meta, &["list"]);
+    let theme_subs = subcommand_words(meta, &["theme"]);
+    let theme_set_subs = subcommand_words(meta, &["theme", "set"]);
+
     let root_flags = meta.flags.join(" ");
     let encrypt_flags = subcommand_flags(meta, &["encrypt"]);
     let decrypt_flags = subcommand_flags(meta, &["decrypt"]);
@@ -504,7 +630,38 @@ fn generate_zsh(
     let export_flags = subcommand_flags(meta, &["export-age"]);
     let archive_flags = subcommand_flags(meta, &["archive"]);
     let extract_flags = subcommand_flags(meta, &["extract"]);
+    let zip_flags = subcommand_flags(meta, &["zip"]);
     let zip_create_flags = subcommand_flags(meta, &["zip", "create"]);
+    let key_flags = subcommand_flags(meta, &["key"]);
+    let key_add_flags = subcommand_flags(meta, &["key", "add"]);
+    let key_show_flags = subcommand_flags(meta, &["key", "show"]);
+    let key_list_flags = subcommand_flags(meta, &["key", "list"]);
+    let key_remove_flags = subcommand_flags(meta, &["key", "remove"]);
+    let key_rename_flags = subcommand_flags(meta, &["key", "rename"]);
+    let key_refresh_flags = subcommand_flags(meta, &["key", "refresh"]);
+    let key_gen_flags = subcommand_flags(meta, &["key", "generate"]);
+    let key_pub_flags = subcommand_flags(meta, &["key", "public"]);
+    let key_self_flags = subcommand_flags(meta, &["key", "self"]);
+    let key_self_set_flags = subcommand_flags(meta, &["key", "self", "set"]);
+    let key_self_show_flags = subcommand_flags(meta, &["key", "self", "show"]);
+    let key_self_clear_flags = subcommand_flags(meta, &["key", "self", "clear"]);
+    let list_flags = subcommand_flags(meta, &["list"]);
+    let list_create_flags = subcommand_flags(meta, &["list", "create"]);
+    let list_add_flags = subcommand_flags(meta, &["list", "add"]);
+    let list_remove_flags = subcommand_flags(meta, &["list", "remove"]);
+    let list_delete_flags = subcommand_flags(meta, &["list", "delete"]);
+    let list_rename_flags = subcommand_flags(meta, &["list", "rename"]);
+    let list_show_flags = subcommand_flags(meta, &["list", "show"]);
+    let list_list_flags = subcommand_flags(meta, &["list", "list"]);
+    let list_resolve_flags = subcommand_flags(meta, &["list", "resolve"]);
+    let completion_flags = subcommand_flags(meta, &["completion"]);
+    let theme_flags = subcommand_flags(meta, &["theme"]);
+    let theme_show_flags = subcommand_flags(meta, &["theme", "show"]);
+    let theme_set_flags = subcommand_flags(meta, &["theme", "set"]);
+    let theme_set_plain_flags = subcommand_flags(meta, &["theme", "set", "plain"]);
+    let theme_set_light_flags = subcommand_flags(meta, &["theme", "set", "light"]);
+    let theme_set_dark_flags = subcommand_flags(meta, &["theme", "set", "dark"]);
+    let theme_set_custom_flags = subcommand_flags(meta, &["theme", "set", "custom"]);
 
     format!(
         r#"#compdef vcrypt
@@ -544,7 +701,7 @@ _vcrypt() {{
             --db=*)
                 db_args=(--db "${{w#--db=}}")
                 ;;
-            -f|--format|--cipher|--chunk-size|--mime|-r|--to|-g|--list|--group|--recovery-key-file|-o|--output|-i|--identity|--name|--search|--key|--text|--background)
+            {val_flags_pipe})
                 expect_val=1
                 ;;
             -*)
@@ -577,9 +734,12 @@ _vcrypt() {{
             _vcrypt_dyn lists "$cur" "${{db_args[@]}}"
             return 0
             ;;
+        --chunk-size|--mime|--name|--search|--key|--text|--background)
+            return 0
+            ;;
     esac
 
-    local cmd="" sub=""
+    local cmd="" sub="" sub2=""
     (( ${{#pos[@]}} >= 1 )) && cmd="${{pos[1]}}"
     [[ "$cmd" == "group" ]] && cmd="list"
     (( ${{#pos[@]}} >= 2 )) && sub="${{pos[2]}}"
@@ -587,6 +747,7 @@ _vcrypt() {{
         key:ls|list:ls) sub="list" ;;
         key:rm|list:rm) sub="remove" ;;
     esac
+    (( ${{#pos[@]}} >= 3 )) && sub2="${{pos[3]}}"
 
     if [[ -z "$cmd" ]]; then
         if [[ "$cur" == -* ]]; then
@@ -606,7 +767,11 @@ _vcrypt() {{
         extract) [[ "$cur" == -* ]] && compadd -- {extract_flags} || _files ;;
         zip)
             if [[ -z "$sub" ]]; then
-                compadd -- {zip_subs}
+                if [[ "$cur" == -* ]]; then
+                    compadd -- {zip_flags}
+                else
+                    compadd -- {zip_subs}
+                fi
             elif [[ "$cur" == -* ]]; then
                 compadd -- {zip_create_flags}
             else
@@ -615,20 +780,62 @@ _vcrypt() {{
             ;;
         key)
             if [[ -z "$sub" ]]; then
-                compadd -- {key_subs}
+                if [[ "$cur" == -* ]]; then
+                    compadd -- {key_flags}
+                else
+                    compadd -- {key_subs}
+                fi
+                return 0
+            fi
+            if [[ "$cur" == -* ]]; then
+                case "$sub" in
+                    add) compadd -- {key_add_flags} ;;
+                    show) compadd -- {key_show_flags} ;;
+                    list) compadd -- {key_list_flags} ;;
+                    remove) compadd -- {key_remove_flags} ;;
+                    rename) compadd -- {key_rename_flags} ;;
+                    refresh) compadd -- {key_refresh_flags} ;;
+                    generate) compadd -- {key_gen_flags} ;;
+                    public) compadd -- {key_pub_flags} ;;
+                    self)
+                        case "$sub2" in
+                            set) compadd -- {key_self_set_flags} ;;
+                            show) compadd -- {key_self_show_flags} ;;
+                            clear) compadd -- {key_self_clear_flags} ;;
+                            *) compadd -- {key_self_flags} ;;
+                        esac
+                        ;;
+                esac
                 return 0
             fi
             case "$sub" in
                 show|remove|rename) _vcrypt_dyn contacts "$cur" "${{db_args[@]}}" ;;
                 refresh) _vcrypt_dyn forge-accounts "$cur" "${{db_args[@]}}" ;;
-                generate) compadd -- {key_kinds} ;;
+                generate) (( ${{#pos[@]}} == 2 )) && compadd -- {key_kinds} ;;
                 public) _files ;;
-                self) compadd -- set show clear ;;
+                self) (( ${{#pos[@]}} == 2 )) && compadd -- {key_self_subs} ;;
             esac
             ;;
         list)
             if [[ -z "$sub" ]]; then
-                compadd -- {list_subs}
+                if [[ "$cur" == -* ]]; then
+                    compadd -- {list_flags}
+                else
+                    compadd -- {list_subs}
+                fi
+                return 0
+            fi
+            if [[ "$cur" == -* ]]; then
+                case "$sub" in
+                    create) compadd -- {list_create_flags} ;;
+                    add) compadd -- {list_add_flags} ;;
+                    remove) compadd -- {list_remove_flags} ;;
+                    delete) compadd -- {list_delete_flags} ;;
+                    rename) compadd -- {list_rename_flags} ;;
+                    show) compadd -- {list_show_flags} ;;
+                    list) compadd -- {list_list_flags} ;;
+                    resolve) compadd -- {list_resolve_flags} ;;
+                esac
                 return 0
             fi
             case "$sub" in
@@ -649,12 +856,39 @@ _vcrypt() {{
                     ;;
             esac
             ;;
-        completion) compadd -- {shells} ;;
+        completion)
+            if [[ "$cur" == -* ]]; then
+                compadd -- {completion_flags}
+            else
+                compadd -- {shells}
+            fi
+            ;;
         theme)
             if [[ -z "$sub" ]]; then
-                compadd -- {theme_subs}
-            elif [[ "$sub" == "set" ]]; then
-                compadd -- plain light dark custom
+                if [[ "$cur" == -* ]]; then
+                    compadd -- {theme_flags}
+                else
+                    compadd -- {theme_subs}
+                fi
+                return 0
+            fi
+            if [[ "$cur" == -* ]]; then
+                case "$sub" in
+                    show) compadd -- {theme_show_flags} ;;
+                    set)
+                        case "$sub2" in
+                            plain) compadd -- {theme_set_plain_flags} ;;
+                            light) compadd -- {theme_set_light_flags} ;;
+                            dark) compadd -- {theme_set_dark_flags} ;;
+                            custom) compadd -- {theme_set_custom_flags} ;;
+                            *) compadd -- {theme_set_flags} ;;
+                        esac
+                        ;;
+                esac
+                return 0
+            fi
+            if [[ "$sub" == "set" && ${{#pos[@]}} -eq 2 ]]; then
+                compadd -- {theme_set_subs}
             fi
             ;;
     esac
@@ -665,6 +899,129 @@ compdef _vcrypt vcrypt
     )
 }
 
+fn fish_seen_expr(cmd: &CmdMeta, extra: Option<&str>) -> String {
+    let mut parts = vec![cmd.name.clone()];
+    parts.extend(cmd.aliases.iter().cloned());
+    let seen = format!("__fish_seen_subcommand_from {}", parts.join(" "));
+    match extra {
+        Some(cond) => format!("{seen}; and {cond}"),
+        None => seen,
+    }
+}
+
+fn fish_emit_arg(
+    out: &mut String,
+    cond: Option<&str>,
+    arg: &ArgMeta,
+    formats: &str,
+    ciphers: &str,
+    shells: &str,
+    key_kinds: &str,
+) {
+    if !arg.is_flag() {
+        return;
+    }
+    let mut line = String::from("complete -c vcrypt");
+    if let Some(c) = cond {
+        let _ = write!(line, " -n '{c}'");
+    }
+    if let Some(short) = arg.short {
+        let _ = write!(line, " -s {short}");
+    }
+    if let Some(long) = &arg.long {
+        let _ = write!(line, " -l {long}");
+    }
+    if arg.takes_value {
+        match arg.id.as_str() {
+            "format" => {
+                let _ = write!(line, " -x -a '{formats}'");
+            }
+            "cipher" => {
+                let _ = write!(line, " -x -a '{ciphers}'");
+            }
+            "shell" => {
+                let _ = write!(line, " -x -a '{shells}'");
+            }
+            "kind" => {
+                let _ = write!(line, " -x -a '{key_kinds}'");
+            }
+            "to" => {
+                let _ = write!(line, " -x -a '(__vcrypt_dyn contacts)'");
+            }
+            "list" => {
+                let _ = write!(line, " -x -a '(__vcrypt_dyn lists)'");
+            }
+            "db" | "identity" | "output" | "recovery_key_file" => {
+                line.push_str(" -r -F");
+            }
+            _ => {
+                line.push_str(" -r -f");
+            }
+        }
+    }
+    out.push_str(&line);
+    out.push('\n');
+
+    for alias in &arg.aliases {
+        let mut alias_line = String::from("complete -c vcrypt");
+        if let Some(c) = cond {
+            let _ = write!(alias_line, " -n '{c}'");
+        }
+        let _ = write!(alias_line, " -l {alias}");
+        if arg.takes_value {
+            if arg.id == "list" {
+                alias_line.push_str(" -x -a '(__vcrypt_dyn lists)'");
+            } else {
+                alias_line.push_str(" -r -f");
+            }
+        }
+        out.push_str(&alias_line);
+        out.push('\n');
+    }
+}
+
+fn fish_emit_subcommand_flags(
+    out: &mut String,
+    path: &[&CmdMeta],
+    formats: &str,
+    ciphers: &str,
+    shells: &str,
+    key_kinds: &str,
+) {
+    let Some(leaf) = path.last().copied() else {
+        return;
+    };
+    let cond_parts: Vec<String> = path
+        .iter()
+        .enumerate()
+        .map(|(idx, node)| {
+            if idx == 0 {
+                fish_seen_expr(node, None)
+            } else {
+                let mut names = vec![node.name.as_str()];
+                names.extend(node.aliases.iter().map(String::as_str));
+                let pos_check = format!("__vcrypt_pos_is {} {}", idx + 1, names.join(" "));
+                fish_seen_expr(node, Some(&pos_check))
+            }
+        })
+        .collect();
+    let cond = cond_parts.join("; and ");
+
+    for arg in &leaf.args {
+        if arg.is_global {
+            continue;
+        }
+        fish_emit_arg(out, Some(&cond), arg, formats, ciphers, shells, key_kinds);
+    }
+
+    for sub in &leaf.subs {
+        let mut child_path = path.to_vec();
+        child_path.push(sub);
+        fish_emit_subcommand_flags(out, &child_path, formats, ciphers, shells, key_kinds);
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 fn generate_fish(
     meta: &CmdMeta,
     formats: &str,
@@ -672,8 +1029,10 @@ fn generate_fish(
     shells: &str,
     key_kinds: &str,
 ) -> String {
+    let val_flags_space = collect_value_flags(meta).join(" ");
     let mut out = String::from("# fish completion for vcrypt\n\n");
-    out.push_str(
+    let _ = writeln!(
+        out,
         r#"function __vcrypt_db_args
     set -l tokens (commandline -opc)
     set -l n (count $tokens)
@@ -696,6 +1055,46 @@ fn generate_fish(
     end
 end
 
+function __vcrypt_pos_tokens
+    set -l tokens (commandline -opc)
+    set -l n (count $tokens)
+    set -l i 2
+    set -l expect_val 0
+    while test $i -le $n
+        set -l tok $tokens[$i]
+        if test $expect_val -eq 1
+            set expect_val 0
+            set i (math $i + 1)
+            continue
+        end
+        if contains -- "$tok" {val_flags_space}
+            set expect_val 1
+        else if string match -q -- '-*' "$tok"
+            # skip option token
+        else
+            echo $tok
+        end
+        set i (math $i + 1)
+    end
+end
+
+function __vcrypt_pos_eq
+    test (count (__vcrypt_pos_tokens)) -eq $argv[1]
+end
+
+function __vcrypt_pos_ge
+    test (count (__vcrypt_pos_tokens)) -ge $argv[1]
+end
+
+function __vcrypt_pos_is
+    set -l pos (__vcrypt_pos_tokens)
+    set -l idx $argv[1]
+    if test (count $pos) -lt $idx
+        return 1
+    end
+    contains -- "$pos[$idx]" $argv[2..-1]
+end
+
 function __vcrypt_dyn
     set -l target $argv[1]
     set -l db_args (__vcrypt_db_args)
@@ -704,62 +1103,75 @@ end
 
 function __vcrypt_dyn_members
     set -l db_args (__vcrypt_db_args)
-    set -l tokens (commandline -opc)
-    set -l list_name ""
-    for i in (seq 1 (count $tokens))
-        if test "$tokens[$i]" = "remove" -o "$tokens[$i]" = "rm"
-            set -l next (math $i + 1)
-            if test $next -le (count $tokens)
-                set list_name $tokens[$next]
-            end
-            break
-        end
-    end
-    if test -n "$list_name"
-        vcrypt __complete list-members $db_args --list "$list_name" -- (commandline -ct) 2>/dev/null
+    set -l pos (__vcrypt_pos_tokens)
+    if test (count $pos) -ge 3
+        vcrypt __complete list-members $db_args --list "$pos[3]" -- (commandline -ct) 2>/dev/null
     end
 end
-
-"#,
+"#
     );
 
+    // Global root flags
+    for arg in &meta.args {
+        if arg.id == "version" {
+            fish_emit_arg(
+                &mut out,
+                Some("__fish_use_subcommand"),
+                arg,
+                formats,
+                ciphers,
+                shells,
+                key_kinds,
+            );
+        } else {
+            fish_emit_arg(&mut out, None, arg, formats, ciphers, shells, key_kinds);
+        }
+    }
+
+    // Top-level subcommands
     let _ = writeln!(
         out,
         "complete -c vcrypt -n '__fish_use_subcommand' -f -a '{}'",
         top_commands_words(meta)
     );
+
+    // Nested subcommands (position-disambiguated so identical subcommand names never collide)
     for sub in &meta.subs {
-        let mut cond = format!("__fish_seen_subcommand_from {}", sub.name);
-        for alias in &sub.aliases {
-            let _ = write!(cond, " {alias}");
-        }
         if !sub.subs.is_empty() {
-            let sub_names = subcommand_words(meta, &sub.name);
-            let _ = writeln!(
-                out,
-                "complete -c vcrypt -n '{cond}; and not __fish_seen_subcommand_from {sub_names}' -f -a '{sub_names}'"
-            );
+            let sub_names = subcommand_words(meta, &[&sub.name]);
+            let cond = fish_seen_expr(sub, Some("__vcrypt_pos_eq 1"));
+            let _ = writeln!(out, "complete -c vcrypt -n '{cond}' -f -a '{sub_names}'");
+        }
+        for nested in &sub.subs {
+            if !nested.subs.is_empty() {
+                let nested_names = subcommand_words(meta, &[&sub.name, &nested.name]);
+                let parent_cond = fish_seen_expr(sub, None);
+                let nested_cond = fish_seen_expr(nested, Some("__vcrypt_pos_eq 2"));
+                let _ = writeln!(
+                    out,
+                    "complete -c vcrypt -n '{parent_cond}; and {nested_cond}' -f -a '{nested_names}'"
+                );
+            }
         }
     }
 
+    // Scoped flags for every subcommand and nested subcommand
+    for sub in &meta.subs {
+        fish_emit_subcommand_flags(&mut out, &[sub], formats, ciphers, shells, key_kinds);
+    }
+
+    // Dynamic positional completions (disambiguated cleanly by positional index)
     let _ = writeln!(
         out,
-        "complete -c vcrypt -s f -l format -x -a '{formats}'\n\
-         complete -c vcrypt -l cipher -x -a '{ciphers}'\n\
-         complete -c vcrypt -s r -l to -x -a '(__vcrypt_dyn contacts)'\n\
-         complete -c vcrypt -s g -l list -x -a '(__vcrypt_dyn lists)'\n\
-         complete -c vcrypt -l group -x -a '(__vcrypt_dyn lists)'\n\
-         complete -c vcrypt -l db -r -F\n\
-         complete -c vcrypt -s i -l identity -r -F\n\
-         complete -c vcrypt -s o -l output -r -F\n\
-         complete -c vcrypt -l recovery-key-file -r -F\n\
-         complete -c vcrypt -n '__fish_seen_subcommand_from completion' -f -a '{shells}'\n\
-         complete -c vcrypt -n '__fish_seen_subcommand_from key; and __fish_seen_subcommand_from generate' -f -a '{key_kinds}'\n\
-         complete -c vcrypt -n '__fish_seen_subcommand_from key; and __fish_seen_subcommand_from show remove rm rename' -f -a '(__vcrypt_dyn contacts)'\n\
-         complete -c vcrypt -n '__fish_seen_subcommand_from key; and __fish_seen_subcommand_from refresh' -f -a '(__vcrypt_dyn forge-accounts)'\n\
-         complete -c vcrypt -n '__fish_seen_subcommand_from list group; and __fish_seen_subcommand_from show delete rename resolve add remove rm' -f -a '(__vcrypt_dyn lists)'\n\
-         complete -c vcrypt -n '__fish_seen_subcommand_from list group; and __fish_seen_subcommand_from remove rm' -f -a '(__vcrypt_dyn_members)'\n\
-         complete -c vcrypt -n '__fish_seen_subcommand_from theme; and __fish_seen_subcommand_from set' -f -a 'plain light dark custom'"
+        "complete -c vcrypt -n '__fish_seen_subcommand_from completion; and __vcrypt_pos_eq 1' -f -a '{shells}'\n\
+         complete -c vcrypt -n '__fish_seen_subcommand_from key; and __fish_seen_subcommand_from generate; and __vcrypt_pos_eq 2' -f -a '{key_kinds}'\n\
+         complete -c vcrypt -n '__fish_seen_subcommand_from key; and __fish_seen_subcommand_from show remove rm rename; and __vcrypt_pos_eq 2' -f -a '(__vcrypt_dyn contacts)'\n\
+         complete -c vcrypt -n '__fish_seen_subcommand_from key; and __fish_seen_subcommand_from refresh; and __vcrypt_pos_eq 2' -f -a '(__vcrypt_dyn forge-accounts)'\n\
+         complete -c vcrypt -n '__fish_seen_subcommand_from list group; and __fish_seen_subcommand_from show delete rename resolve; and __vcrypt_pos_ge 2' -f -a '(__vcrypt_dyn lists)'\n\
+         complete -c vcrypt -n '__fish_seen_subcommand_from list group; and __fish_seen_subcommand_from add; and __vcrypt_pos_eq 2' -f -a '(__vcrypt_dyn lists)'\n\
+         complete -c vcrypt -n '__fish_seen_subcommand_from list group; and __fish_seen_subcommand_from add; and __vcrypt_pos_ge 3' -f -a '(__vcrypt_dyn contacts)'\n\
+         complete -c vcrypt -n '__fish_seen_subcommand_from list group; and __fish_seen_subcommand_from remove rm; and __vcrypt_pos_eq 2' -f -a '(__vcrypt_dyn lists)'\n\
+         complete -c vcrypt -n '__fish_seen_subcommand_from list group; and __fish_seen_subcommand_from remove rm; and __vcrypt_pos_ge 3' -f -a '(__vcrypt_dyn_members)'"
     );
     out
 }
@@ -773,15 +1185,59 @@ fn generate_powershell(
     key_kinds: &str,
 ) -> String {
     let top_cmds = ps_array(&top_commands_words(meta));
-    let key_subs = ps_array(&subcommand_words(meta, "key"));
-    let list_subs = ps_array(&subcommand_words(meta, "list"));
-    let zip_subs = ps_array(&subcommand_words(meta, "zip"));
-    let theme_subs = ps_array(&subcommand_words(meta, "theme"));
+    let val_flags = ps_array(&collect_value_flags(meta).join(" "));
+
+    let zip_subs = ps_array(&subcommand_words(meta, &["zip"]));
+    let key_subs = ps_array(&subcommand_words(meta, &["key"]));
+    let key_self_subs = ps_array(&subcommand_words(meta, &["key", "self"]));
+    let list_subs = ps_array(&subcommand_words(meta, &["list"]));
+    let theme_subs = ps_array(&subcommand_words(meta, &["theme"]));
+    let theme_set_subs = ps_array(&subcommand_words(meta, &["theme", "set"]));
+
     let format_arr = ps_array(formats);
     let cipher_arr = ps_array(ciphers);
     let shell_arr = ps_array(shells);
     let kind_arr = ps_array(key_kinds);
+
     let root_flags = ps_array(&meta.flags.join(" "));
+    let encrypt_flags = ps_array(&subcommand_flags(meta, &["encrypt"]));
+    let decrypt_flags = ps_array(&subcommand_flags(meta, &["decrypt"]));
+    let inspect_flags = ps_array(&subcommand_flags(meta, &["inspect"]));
+    let export_flags = ps_array(&subcommand_flags(meta, &["export-age"]));
+    let archive_flags = ps_array(&subcommand_flags(meta, &["archive"]));
+    let extract_flags = ps_array(&subcommand_flags(meta, &["extract"]));
+    let zip_flags = ps_array(&subcommand_flags(meta, &["zip"]));
+    let zip_create_flags = ps_array(&subcommand_flags(meta, &["zip", "create"]));
+    let key_flags = ps_array(&subcommand_flags(meta, &["key"]));
+    let key_add_flags = ps_array(&subcommand_flags(meta, &["key", "add"]));
+    let key_show_flags = ps_array(&subcommand_flags(meta, &["key", "show"]));
+    let key_list_flags = ps_array(&subcommand_flags(meta, &["key", "list"]));
+    let key_remove_flags = ps_array(&subcommand_flags(meta, &["key", "remove"]));
+    let key_rename_flags = ps_array(&subcommand_flags(meta, &["key", "rename"]));
+    let key_refresh_flags = ps_array(&subcommand_flags(meta, &["key", "refresh"]));
+    let key_gen_flags = ps_array(&subcommand_flags(meta, &["key", "generate"]));
+    let key_pub_flags = ps_array(&subcommand_flags(meta, &["key", "public"]));
+    let key_self_flags = ps_array(&subcommand_flags(meta, &["key", "self"]));
+    let key_self_set_flags = ps_array(&subcommand_flags(meta, &["key", "self", "set"]));
+    let key_self_show_flags = ps_array(&subcommand_flags(meta, &["key", "self", "show"]));
+    let key_self_clear_flags = ps_array(&subcommand_flags(meta, &["key", "self", "clear"]));
+    let list_flags = ps_array(&subcommand_flags(meta, &["list"]));
+    let list_create_flags = ps_array(&subcommand_flags(meta, &["list", "create"]));
+    let list_add_flags = ps_array(&subcommand_flags(meta, &["list", "add"]));
+    let list_remove_flags = ps_array(&subcommand_flags(meta, &["list", "remove"]));
+    let list_delete_flags = ps_array(&subcommand_flags(meta, &["list", "delete"]));
+    let list_rename_flags = ps_array(&subcommand_flags(meta, &["list", "rename"]));
+    let list_show_flags = ps_array(&subcommand_flags(meta, &["list", "show"]));
+    let list_list_flags = ps_array(&subcommand_flags(meta, &["list", "list"]));
+    let list_resolve_flags = ps_array(&subcommand_flags(meta, &["list", "resolve"]));
+    let completion_flags = ps_array(&subcommand_flags(meta, &["completion"]));
+    let theme_flags = ps_array(&subcommand_flags(meta, &["theme"]));
+    let theme_show_flags = ps_array(&subcommand_flags(meta, &["theme", "show"]));
+    let theme_set_flags = ps_array(&subcommand_flags(meta, &["theme", "set"]));
+    let theme_set_plain_flags = ps_array(&subcommand_flags(meta, &["theme", "set", "plain"]));
+    let theme_set_light_flags = ps_array(&subcommand_flags(meta, &["theme", "set", "light"]));
+    let theme_set_dark_flags = ps_array(&subcommand_flags(meta, &["theme", "set", "dark"]));
+    let theme_set_custom_flags = ps_array(&subcommand_flags(meta, &["theme", "set", "custom"]));
 
     format!(
         r#"# PowerShell completion for vcrypt (native Register-ArgumentCompleter)
@@ -792,6 +1248,7 @@ Register-ArgumentCompleter -Native -CommandName vcrypt -ScriptBlock {{
     $dbArgs = @()
     $pos = @()
     $expectVal = $false
+    $valFlags = {val_flags}
     for ($i = 1; $i -lt $elements.Count; $i++) {{
         $tok = $elements[$i]
         if ($tok -eq $wordToComplete -and $i -eq ($elements.Count - 1)) {{
@@ -810,7 +1267,7 @@ Register-ArgumentCompleter -Native -CommandName vcrypt -ScriptBlock {{
             $dbArgs = @('--db', $tok.Substring(5))
             continue
         }}
-        if ($tok -in @('-f','--format','--cipher','--chunk-size','--mime','-r','--to','-g','--list','--group','--recovery-key-file','-o','--output','-i','--identity','--name','--search','--key','--text','--background')) {{
+        if ($tok -in $valFlags) {{
             $expectVal = $true
             continue
         }}
@@ -838,6 +1295,7 @@ Register-ArgumentCompleter -Native -CommandName vcrypt -ScriptBlock {{
         '--cipher' {{ & $emit {cipher_arr}; return }}
         {{ $_ -in @('-r', '--to') }} {{ & $dyn 'contacts' @(); return }}
         {{ $_ -in @('-g', '--list', '--group') }} {{ & $dyn 'lists' @(); return }}
+        {{ $_ -in @('--chunk-size', '--mime', '--name', '--search', '--key', '--text', '--background') }} {{ return }}
     }}
 
     $cmd = if ($pos.Count -ge 1) {{ $pos[0] }} else {{ '' }}
@@ -845,31 +1303,79 @@ Register-ArgumentCompleter -Native -CommandName vcrypt -ScriptBlock {{
     $sub = if ($pos.Count -ge 2) {{ $pos[1] }} else {{ '' }}
     if ($cmd -in @('key','list') -and $sub -eq 'ls') {{ $sub = 'list' }}
     if ($cmd -in @('key','list') -and $sub -eq 'rm') {{ $sub = 'remove' }}
+    $sub2 = if ($pos.Count -ge 3) {{ $pos[2] }} else {{ '' }}
+    $isFlag = $wordToComplete.StartsWith('-')
 
     if (-not $cmd) {{
-        if ($wordToComplete.StartsWith('-')) {{
-            & $emit {root_flags}
-        }} else {{
-            & $emit {top_cmds}
-        }}
+        if ($isFlag) {{ & $emit {root_flags} }} else {{ & $emit {top_cmds} }}
         return
     }}
 
     switch ($cmd) {{
+        'encrypt' {{ if ($isFlag) {{ & $emit {encrypt_flags} }} }}
+        'decrypt' {{ if ($isFlag) {{ & $emit {decrypt_flags} }} }}
+        'inspect' {{ if ($isFlag) {{ & $emit {inspect_flags} }} }}
+        'export-age' {{ if ($isFlag) {{ & $emit {export_flags} }} }}
+        'archive' {{ if ($isFlag) {{ & $emit {archive_flags} }} }}
+        'extract' {{ if ($isFlag) {{ & $emit {extract_flags} }} }}
         'zip' {{
-            if (-not $sub) {{ & $emit {zip_subs} }}
+            if (-not $sub) {{
+                if ($isFlag) {{ & $emit {zip_flags} }} else {{ & $emit {zip_subs} }}
+            }} elseif ($isFlag) {{
+                & $emit {zip_create_flags}
+            }}
         }}
         'key' {{
-            if (-not $sub) {{ & $emit {key_subs}; return }}
+            if (-not $sub) {{
+                if ($isFlag) {{ & $emit {key_flags} }} else {{ & $emit {key_subs} }}
+                return
+            }}
+            if ($isFlag) {{
+                switch ($sub) {{
+                    'add' {{ & $emit {key_add_flags} }}
+                    'show' {{ & $emit {key_show_flags} }}
+                    'list' {{ & $emit {key_list_flags} }}
+                    'remove' {{ & $emit {key_remove_flags} }}
+                    'rename' {{ & $emit {key_rename_flags} }}
+                    'refresh' {{ & $emit {key_refresh_flags} }}
+                    'generate' {{ & $emit {key_gen_flags} }}
+                    'public' {{ & $emit {key_pub_flags} }}
+                    'self' {{
+                        switch ($sub2) {{
+                            'set' {{ & $emit {key_self_set_flags} }}
+                            'show' {{ & $emit {key_self_show_flags} }}
+                            'clear' {{ & $emit {key_self_clear_flags} }}
+                            default {{ & $emit {key_self_flags} }}
+                        }}
+                    }}
+                }}
+                return
+            }}
             switch ($sub) {{
                 {{ $_ -in @('show','remove','rename') }} {{ & $dyn 'contacts' @() }}
                 'refresh' {{ & $dyn 'forge-accounts' @() }}
-                'generate' {{ & $emit {kind_arr} }}
-                'self' {{ & $emit @('set','show','clear') }}
+                'generate' {{ if ($pos.Count -eq 2) {{ & $emit {kind_arr} }} }}
+                'self' {{ if ($pos.Count -eq 2) {{ & $emit {key_self_subs} }} }}
             }}
         }}
         'list' {{
-            if (-not $sub) {{ & $emit {list_subs}; return }}
+            if (-not $sub) {{
+                if ($isFlag) {{ & $emit {list_flags} }} else {{ & $emit {list_subs} }}
+                return
+            }}
+            if ($isFlag) {{
+                switch ($sub) {{
+                    'create' {{ & $emit {list_create_flags} }}
+                    'add' {{ & $emit {list_add_flags} }}
+                    'remove' {{ & $emit {list_remove_flags} }}
+                    'delete' {{ & $emit {list_delete_flags} }}
+                    'rename' {{ & $emit {list_rename_flags} }}
+                    'show' {{ & $emit {list_show_flags} }}
+                    'list' {{ & $emit {list_list_flags} }}
+                    'resolve' {{ & $emit {list_resolve_flags} }}
+                }}
+                return
+            }}
             switch ($sub) {{
                 {{ $_ -in @('show','delete','rename','resolve') }} {{ & $dyn 'lists' @() }}
                 'add' {{
@@ -884,10 +1390,30 @@ Register-ArgumentCompleter -Native -CommandName vcrypt -ScriptBlock {{
                 }}
             }}
         }}
-        'completion' {{ & $emit {shell_arr} }}
+        'completion' {{
+            if ($isFlag) {{ & $emit {completion_flags} }} else {{ & $emit {shell_arr} }}
+        }}
         'theme' {{
-            if (-not $sub) {{ & $emit {theme_subs} }}
-            elseif ($sub -eq 'set') {{ & $emit @('plain','light','dark','custom') }}
+            if (-not $sub) {{
+                if ($isFlag) {{ & $emit {theme_flags} }} else {{ & $emit {theme_subs} }}
+                return
+            }}
+            if ($isFlag) {{
+                switch ($sub) {{
+                    'show' {{ & $emit {theme_show_flags} }}
+                    'set' {{
+                        switch ($sub2) {{
+                            'plain' {{ & $emit {theme_set_plain_flags} }}
+                            'light' {{ & $emit {theme_set_light_flags} }}
+                            'dark' {{ & $emit {theme_set_dark_flags} }}
+                            'custom' {{ & $emit {theme_set_custom_flags} }}
+                            default {{ & $emit {theme_set_flags} }}
+                        }}
+                    }}
+                }}
+                return
+            }}
+            if ($sub -eq 'set' -and $pos.Count -eq 2) {{ & $emit {theme_set_subs} }}
         }}
     }}
 }}
@@ -900,6 +1426,7 @@ fn ps_array(words: &str) -> String {
     format!("@({})", quoted.join(","))
 }
 
+#[allow(clippy::too_many_lines)]
 fn generate_nushell(
     meta: &CmdMeta,
     formats: &str,
@@ -908,16 +1435,52 @@ fn generate_nushell(
     key_kinds: &str,
 ) -> String {
     let top_list = nu_list(&top_commands_words(meta));
+    let zip_list = nu_list(&subcommand_words(meta, &["zip"]));
+    let key_list = nu_list(&subcommand_words(meta, &["key"]));
+    let key_self_list = nu_list(&subcommand_words(meta, &["key", "self"]));
+    let list_list = nu_list(&subcommand_words(meta, &["list"]));
+    let theme_list = nu_list(&subcommand_words(meta, &["theme"]));
+    let theme_set_list = nu_list(&subcommand_words(meta, &["theme", "set"]));
     let fmt_list = nu_list(formats);
     let cipher_list = nu_list(ciphers);
     let shell_list = nu_list(shells);
     let kind_list = nu_list(key_kinds);
+
+    let global_flags = "\
+    --quiet(-q)\n    \
+    --no-progress\n    \
+    --db: path\n    \
+    --help(-h)";
 
     format!(
         r#"# Nushell completion for vcrypt
 
 def "nu-complete vcrypt subcommands" [] {{
     {top_list}
+}}
+
+def "nu-complete vcrypt zip subcommands" [] {{
+    {zip_list}
+}}
+
+def "nu-complete vcrypt key subcommands" [] {{
+    {key_list}
+}}
+
+def "nu-complete vcrypt key self subcommands" [] {{
+    {key_self_list}
+}}
+
+def "nu-complete vcrypt list subcommands" [] {{
+    {list_list}
+}}
+
+def "nu-complete vcrypt theme subcommands" [] {{
+    {theme_list}
+}}
+
+def "nu-complete vcrypt theme set subcommands" [] {{
+    {theme_set_list}
 }}
 
 def "nu-complete vcrypt formats" [] {{
@@ -936,8 +1499,20 @@ def "nu-complete vcrypt key-kinds" [] {{
     {kind_list}
 }}
 
+def "nu-complete vcrypt extract-db" [context: string] {{
+    let dq = ($context | parse --regex '--db(?:=|\s+)"([^"]+)"' | get -o 0.capture0)
+    if ($dq | is-not-empty) {{
+        return $dq
+    }}
+    let sq = ($context | parse --regex "--db(?:=|\\s+)'([^']+)'" | get -o 0.capture0)
+    if ($sq | is-not-empty) {{
+        return $sq
+    }}
+    $context | parse --regex '--db(?:=|\s+)(\S+)' | get -o 0.capture0 | default ""
+}}
+
 def "nu-complete vcrypt contacts" [context: string] {{
-    let db = ($context | parse --regex '--db(?:=|\s+)(\S+)' | get -i 0.capture0)
+    let db = (nu-complete vcrypt extract-db $context)
     if ($db | is-empty) {{
         ^vcrypt __complete contacts -- "" | lines
     }} else {{
@@ -946,7 +1521,7 @@ def "nu-complete vcrypt contacts" [context: string] {{
 }}
 
 def "nu-complete vcrypt forge-accounts" [context: string] {{
-    let db = ($context | parse --regex '--db(?:=|\s+)(\S+)' | get -i 0.capture0)
+    let db = (nu-complete vcrypt extract-db $context)
     if ($db | is-empty) {{
         ^vcrypt __complete forge-accounts -- "" | lines
     }} else {{
@@ -955,7 +1530,7 @@ def "nu-complete vcrypt forge-accounts" [context: string] {{
 }}
 
 def "nu-complete vcrypt lists" [context: string] {{
-    let db = ($context | parse --regex '--db(?:=|\s+)(\S+)' | get -i 0.capture0)
+    let db = (nu-complete vcrypt extract-db $context)
     if ($db | is-empty) {{
         ^vcrypt __complete lists -- "" | lines
     }} else {{
@@ -963,12 +1538,22 @@ def "nu-complete vcrypt lists" [context: string] {{
     }}
 }}
 
+def "nu-complete vcrypt list-members" [context: string] {{
+    let list_name = ($context | parse --regex '(?:^|\s)(?:list|group)\s+(?:remove|rm)\s+"?([^"\s]+)"?' | get -o 0.capture0 | default "")
+    if ($list_name | is-empty) {{
+        return []
+    }}
+    let db = (nu-complete vcrypt extract-db $context)
+    if ($db | is-empty) {{
+        ^vcrypt __complete list-members --list $list_name -- "" | lines
+    }} else {{
+        ^vcrypt __complete list-members --db $db --list $list_name -- "" | lines
+    }}
+}}
+
 export extern "vcrypt" [
     subcommand?: string@"nu-complete vcrypt subcommands"
-    --quiet(-q)
-    --no-progress
-    --db: path
-    --help(-h)
+    {global_flags}
     --version(-V)
 ]
 
@@ -981,6 +1566,7 @@ export extern "vcrypt encrypt" [
     --mime: string
     --to(-r): string@"nu-complete vcrypt contacts"
     --list(-g): string@"nu-complete vcrypt lists"
+    --group: string@"nu-complete vcrypt lists"
     --passphrase(-p)
     --add-recovery-key
     --recovery-key-file: path
@@ -989,6 +1575,7 @@ export extern "vcrypt encrypt" [
     --pqc-only
     --no-pq-warn
     --output(-o): path
+    {global_flags}
 ]
 
 export extern "vcrypt decrypt" [
@@ -1000,6 +1587,141 @@ export extern "vcrypt decrypt" [
     --pqc-only
     --no-pq-warn
     --output(-o): path
+    {global_flags}
+]
+
+export extern "vcrypt inspect" [
+    input: path
+    --json
+    {global_flags}
+]
+
+export extern "vcrypt export-age" [
+    input: path
+    --identity(-i): path
+    --passphrase(-p)
+    --recovery-key-file: path
+    --recovery-key
+    --to(-r): string@"nu-complete vcrypt contacts"
+    --list(-g): string@"nu-complete vcrypt lists"
+    --group: string@"nu-complete vcrypt lists"
+    --export-passphrase
+    --armor(-a)
+    --no-self
+    --pqc-only
+    --no-pq-warn
+    --output(-o): path
+    {global_flags}
+]
+
+export extern "vcrypt archive" [
+    ...paths: path
+    --flat
+    --format(-f): string@"nu-complete vcrypt formats"
+    --cipher: string@"nu-complete vcrypt ciphers"
+    --chunk-size: int
+    --to(-r): string@"nu-complete vcrypt contacts"
+    --list(-g): string@"nu-complete vcrypt lists"
+    --group: string@"nu-complete vcrypt lists"
+    --passphrase(-p)
+    --armor(-a)
+    --no-self
+    --pqc-only
+    --no-pq-warn
+    --output(-o): path
+    {global_flags}
+]
+
+export extern "vcrypt extract" [
+    input: path
+    --identity(-i): path
+    --passphrase(-p)
+    --recovery-key-file: path
+    --recovery-key
+    --pqc-only
+    --no-pq-warn
+    --output(-o): path
+    {global_flags}
+]
+
+export extern "vcrypt zip" [
+    subcommand?: string@"nu-complete vcrypt zip subcommands"
+    {global_flags}
+]
+
+export extern "vcrypt zip create" [
+    ...files: path
+    --to(-r): string@"nu-complete vcrypt contacts"
+    --list(-g): string@"nu-complete vcrypt lists"
+    --group: string@"nu-complete vcrypt lists"
+    --no-self
+    --show-password
+    --pqc-only
+    --no-pq-warn
+    --output(-o): path
+    {global_flags}
+]
+
+export extern "vcrypt key" [
+    subcommand?: string@"nu-complete vcrypt key subcommands"
+    {global_flags}
+]
+
+export extern "vcrypt key add" [
+    target: string
+    public_key?: string
+    --name: string
+    --append
+    --preview
+    --json
+    {global_flags}
+]
+
+export extern "vcrypt key show" [
+    target: string@"nu-complete vcrypt contacts"
+    --json
+    {global_flags}
+]
+
+export extern "vcrypt key list" [
+    --search: string
+    --raw
+    --json
+    {global_flags}
+]
+
+export extern "vcrypt key ls" [
+    --search: string
+    --raw
+    --json
+    {global_flags}
+]
+
+export extern "vcrypt key remove" [
+    target: string@"nu-complete vcrypt contacts"
+    --key: string
+    --yes(-y)
+    {global_flags}
+]
+
+export extern "vcrypt key rm" [
+    target: string@"nu-complete vcrypt contacts"
+    --key: string
+    --yes(-y)
+    {global_flags}
+]
+
+export extern "vcrypt key rename" [
+    old: string@"nu-complete vcrypt contacts"
+    new: string
+    {global_flags}
+]
+
+export extern "vcrypt key refresh" [
+    account: string@"nu-complete vcrypt forge-accounts"
+    --preview
+    --json
+    {global_flags}
 ]
 
 export extern "vcrypt key generate" [
@@ -1008,14 +1730,137 @@ export extern "vcrypt key generate" [
     --pqc-only
     --no-pq-warn
     --output(-o): path
+    {global_flags}
 ]
 
-export extern "vcrypt key refresh" [
-    account: string@"nu-complete vcrypt forge-accounts"
+export extern "vcrypt key public" [
+    identity_file: path
+    {global_flags}
+]
+
+export extern "vcrypt key self" [
+    subcommand?: string@"nu-complete vcrypt key self subcommands"
+    {global_flags}
+]
+
+export extern "vcrypt key self set" [
+    public_key: string
+    --pqc-only
+    --no-pq-warn
+    {global_flags}
+]
+
+export extern "vcrypt key self show" [
+    {global_flags}
+]
+
+export extern "vcrypt key self clear" [
+    {global_flags}
+]
+
+export extern "vcrypt list" [
+    subcommand?: string@"nu-complete vcrypt list subcommands"
+    {global_flags}
+]
+
+export extern "vcrypt group" [
+    subcommand?: string@"nu-complete vcrypt list subcommands"
+    {global_flags}
+]
+
+export extern "vcrypt list create" [
+    name: string
+    {global_flags}
+]
+
+export extern "vcrypt list add" [
+    name: string@"nu-complete vcrypt lists"
+    ...members: string@"nu-complete vcrypt contacts"
+    {global_flags}
+]
+
+export extern "vcrypt list remove" [
+    name: string@"nu-complete vcrypt lists"
+    ...members: string@"nu-complete vcrypt list-members"
+    {global_flags}
+]
+
+export extern "vcrypt list rm" [
+    name: string@"nu-complete vcrypt lists"
+    ...members: string@"nu-complete vcrypt list-members"
+    {global_flags}
+]
+
+export extern "vcrypt list delete" [
+    name: string@"nu-complete vcrypt lists"
+    {global_flags}
+]
+
+export extern "vcrypt list rename" [
+    old: string@"nu-complete vcrypt lists"
+    new: string
+    {global_flags}
+]
+
+export extern "vcrypt list show" [
+    name: string@"nu-complete vcrypt lists"
+    --raw-members
+    --json
+    {global_flags}
+]
+
+export extern "vcrypt list list" [
+    --json
+    {global_flags}
+]
+
+export extern "vcrypt list ls" [
+    --json
+    {global_flags}
+]
+
+export extern "vcrypt list resolve" [
+    ...names: string@"nu-complete vcrypt lists"
+    --json
+    {global_flags}
 ]
 
 export extern "vcrypt completion" [
     shell: string@"nu-complete vcrypt shells"
+    {global_flags}
+]
+
+export extern "vcrypt theme" [
+    subcommand?: string@"nu-complete vcrypt theme subcommands"
+    {global_flags}
+]
+
+export extern "vcrypt theme show" [
+    --json
+    {global_flags}
+]
+
+export extern "vcrypt theme set" [
+    mode?: string@"nu-complete vcrypt theme set subcommands"
+    {global_flags}
+]
+
+export extern "vcrypt theme set plain" [
+    {global_flags}
+]
+
+export extern "vcrypt theme set light" [
+    {global_flags}
+]
+
+export extern "vcrypt theme set dark" [
+    {global_flags}
+]
+
+export extern "vcrypt theme set custom" [
+    --text: string
+    --background: string
+    {global_flags}
 ]
 "#
     )

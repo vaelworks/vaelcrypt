@@ -9,7 +9,10 @@ use std::{
 
 use vaelcrypt::{AppearanceFile, Rgb, TerminalTheme, keybook::Client};
 
-use crate::cli::{ThemeArgs, ThemeCommands, ThemeSetCommands};
+use crate::{
+    cli::{ThemeArgs, ThemeCommands, ThemeSetCommands},
+    commands::{CliError, CliResult},
+};
 
 const ROOT_HELP_TITLE: &str =
     "Vaelcrypt — local post-quantum .vcrypt & age encryption with pinned public keys.";
@@ -119,22 +122,21 @@ fn stderr_or_stdout_supports_truecolor() -> bool {
 }
 
 /// Executes `vcrypt theme <show|set>`.
-pub(crate) fn run(args: &ThemeArgs) -> Result<(), String> {
-    let file = AppearanceFile::for_user(Client::Terminal)
-        .map_err(|_| "no per-user terminal theme location is available".to_owned())?;
+pub(crate) fn run(args: &ThemeArgs) -> CliResult<()> {
+    let file = AppearanceFile::for_user(Client::Terminal).map_err(|err| {
+        keybook_theme_err(&err, "no per-user terminal theme location is available")
+    })?;
     match &args.command {
         ThemeCommands::Show { json } => {
             let theme = load_theme_for_cli(&file)?;
             let mut stdout = io::stdout().lock();
             if *json {
-                let encoded = theme
-                    .to_json()
-                    .map_err(|err| format!("could not format terminal theme JSON: {err}"))?;
-                writeln!(stdout, "{encoded}")
-                    .map_err(|_| "could not write terminal theme to stdout".to_owned())?;
+                let encoded = theme.to_json().map_err(|err| {
+                    keybook_theme_err(&err, "could not format terminal theme JSON")
+                })?;
+                writeln!(stdout, "{encoded}")?;
             } else {
-                writeln!(stdout, "{}", theme.encode())
-                    .map_err(|_| "could not write terminal theme to stdout".to_owned())?;
+                writeln!(stdout, "{}", theme.encode())?;
             }
             Ok(())
         }
@@ -145,27 +147,41 @@ pub(crate) fn run(args: &ThemeArgs) -> Result<(), String> {
                 ThemeSetCommands::Dark => TerminalTheme::Dark,
                 ThemeSetCommands::Custom { text, background } => {
                     TerminalTheme::custom(text, background.as_deref())
-                        .map_err(|err| err.message().to_owned())?
+                        .map_err(|err| CliError::Message(err.to_string()))?
                 }
             };
-            theme.save_to(&file).map_err(|_| {
-                "could not save the terminal theme; check terminal-theme and its config directory for permissions or blocking entries".to_owned()
+            theme.save_to(&file).map_err(|err| {
+                keybook_theme_err(
+                    &err,
+                    "could not save the terminal theme; check terminal-theme and its config directory for permissions or blocking entries",
+                )
             })
         }
     }
 }
 
-fn load_theme_for_cli(file: &AppearanceFile) -> Result<TerminalTheme, String> {
+fn keybook_theme_err(err: &vaelcrypt::keybook::Error, context: &str) -> CliError {
+    CliError::Message(format!("{}: {context}", err.code()))
+}
+
+fn load_theme_for_cli(file: &AppearanceFile) -> CliResult<TerminalTheme> {
     match file.load() {
-        Ok(Some(text)) => TerminalTheme::parse(&text).map_err(|_| {
-            "invalid terminal theme; replace it with 'vcrypt theme set plain'".to_owned()
+        Ok(Some(text)) => TerminalTheme::parse(&text).map_err(|err| {
+            keybook_theme_err(
+                &err,
+                "invalid terminal theme; replace it with 'vcrypt theme set plain'",
+            )
         }),
         Ok(None) => Ok(TerminalTheme::Plain),
-        Err(err) if err.code() == vaelcrypt::keybook::ErrorCode::AppearanceInvalid => Err(
-            "invalid terminal theme; replace it with 'vcrypt theme set plain'".to_owned(),
-        ),
-        Err(_) => Err(
-            "could not read the terminal theme; check terminal-theme and its config directory for permissions or blocking entries".to_owned(),
-        ),
+        Err(err) if err.code() == vaelcrypt::keybook::ErrorCode::AppearanceInvalid => {
+            Err(keybook_theme_err(
+                &err,
+                "invalid terminal theme; replace it with 'vcrypt theme set plain'",
+            ))
+        }
+        Err(err) => Err(keybook_theme_err(
+            &err,
+            "could not read the terminal theme; check terminal-theme and its config directory for permissions or blocking entries",
+        )),
     }
 }

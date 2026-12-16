@@ -199,7 +199,7 @@ pub(crate) struct EncryptArgs {
     #[arg(short = 'f', long, value_enum, default_value_t = FormatArg::Vcrypt)]
     pub(crate) format: FormatArg,
 
-    /// AEAD cipher for `.vcrypt` v1 (`auto`, `aes-256-gcm`, `chacha20-poly1305`).
+    /// AEAD cipher for `.vcrypt` v1 [default: auto].
     #[arg(long, value_enum, value_name = "CIPHER")]
     pub(crate) cipher: Option<CipherArg>,
 
@@ -388,7 +388,7 @@ pub(crate) struct ArchiveArgs {
     #[arg(short = 'f', long, value_enum, default_value_t = FormatArg::Vcrypt)]
     pub(crate) format: FormatArg,
 
-    /// AEAD cipher for `.vcrypt` v1 (`auto`, `aes-256-gcm`, `chacha20-poly1305`).
+    /// AEAD cipher for `.vcrypt` v1 [default: auto].
     #[arg(long, value_enum, value_name = "CIPHER")]
     pub(crate) cipher: Option<CipherArg>,
 
@@ -550,8 +550,8 @@ pub(crate) struct KeyArgs {
 pub(crate) enum KeyCommands {
     /// Pin a local contact key or import keys from a forge account (`github:user`, etc.).
     #[command(
-        override_usage = "vcrypt key add [--name <NAME>] [--append] <TARGET> [<PUBLIC_KEY>]",
-        after_help = "Examples:\n  vcrypt key add github:alice\n  vcrypt key add alice age1pq1...\n  vcrypt key add --name alice age1pq1...\n  vcrypt key add alice ssh-ed25519 AAAA... --append",
+        override_usage = "vcrypt key add [--name <NAME>] [--append] [--preview [--json]] <TARGET> [<PUBLIC_KEY>]",
+        after_help = "Examples:\n  vcrypt key add github:alice\n  vcrypt key add --preview --json github:alice\n  vcrypt key add alice age1pq1...\n  vcrypt key add --name alice age1pq1...\n  vcrypt key add alice ssh-ed25519 AAAA... --append",
         help_template = SUB_TEMPLATE
     )]
     Add(KeyAddArgs),
@@ -588,7 +588,7 @@ pub(crate) enum KeyCommands {
 
     /// Refresh pinned keys for a forge account with diff preview and confirmation.
     #[command(
-        override_usage = "vcrypt key refresh <ACCOUNT>",
+        override_usage = "vcrypt key refresh [--preview [--json]] <ACCOUNT>",
         help_template = SUB_TEMPLATE
     )]
     Refresh(KeyRefreshArgs),
@@ -610,6 +610,7 @@ pub(crate) enum KeyCommands {
 
     /// Configure the optional self-inclusion public recipient.
     #[command(
+        name = "self",
         override_usage = "vcrypt key self <set <PUBLIC_KEY> | show | clear>",
         help_template = SUB_TEMPLATE
     )]
@@ -626,6 +627,14 @@ pub(crate) struct KeyAddArgs {
     /// Append an additional key to an existing local contact.
     #[arg(long)]
     pub(crate) append: bool,
+
+    /// Preview a forge import pin diff without modifying the keybook.
+    #[arg(long)]
+    pub(crate) preview: bool,
+
+    /// Emit machine-readable JSON pin diff (requires `--preview`).
+    #[arg(long, requires = "preview")]
+    pub(crate) json: bool,
 
     /// Forge account (`github:alice`), local contact name, or public key when `--name` is set.
     #[arg(value_name = "TARGET")]
@@ -695,6 +704,14 @@ pub(crate) struct KeyRenameArgs {
 /// Arguments for `vcrypt key refresh`.
 #[derive(Debug, Args)]
 pub(crate) struct KeyRefreshArgs {
+    /// Preview a forge pin refresh diff without modifying the keybook.
+    #[arg(long)]
+    pub(crate) preview: bool,
+
+    /// Emit machine-readable JSON pin diff (requires `--preview`).
+    #[arg(long, requires = "preview")]
+    pub(crate) json: bool,
+
     /// Pinned forge account (`github:alice`, `gitlab:alice`, `codeberg:alice`, `srht:alice`).
     #[arg(value_name = "ACCOUNT")]
     pub(crate) account: String,

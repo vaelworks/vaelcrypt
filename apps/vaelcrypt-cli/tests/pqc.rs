@@ -305,4 +305,101 @@ fn pqc_only_and_env_precedence_fail_closed() {
         .output()
         .unwrap();
     assert!(!self_res.status.success());
+    assert!(String::from_utf8_lossy(&self_res.stderr).contains("PQC_REQUIRED"));
+}
+
+#[test]
+fn mixed_classical_and_pq_rejects_pqc_only_decrypt_and_warns_on_inspect() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+
+    let (pq_id, pq_pub) = gen_key(&home, tmp.path(), "pq.key", &["age"]);
+    let (_ssh_id, ssh_pub) = gen_key(
+        &home,
+        tmp.path(),
+        "ssh.key",
+        &["ssh-ed25519", "--no-pq-warn"],
+    );
+
+    let input = tmp.path().join("mixed.bin");
+    fs::write(&input, b"mixed-classical-and-pq").unwrap();
+
+    let mixed_vcrypt = tmp.path().join("mixed.vcrypt");
+    let enc = cmd_in(&home)
+        .args([
+            "encrypt",
+            "--no-self",
+            "--no-pq-warn",
+            "--to",
+            &pq_pub,
+            "--to",
+            &ssh_pub,
+            "-o",
+            mixed_vcrypt.to_str().unwrap(),
+            input.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(enc.status.success());
+
+    // `vcrypt inspect` MUST emit advisory on MixedClassical (never skip mixed containers).
+    let inspect_res = cmd_in(&home)
+        .args(["inspect", "--json", mixed_vcrypt.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(inspect_res.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&inspect_res.stdout).unwrap();
+    assert_eq!(json["pqc_assessment"], "mixed-classical");
+    let inspect_stderr = String::from_utf8(inspect_res.stderr).unwrap();
+    assert!(
+        inspect_stderr.starts_with("note:") && inspect_stderr.contains("ssh-ed25519"),
+        "expected MixedClassical advisory note on inspect stderr, got: {inspect_stderr}"
+    );
+
+    // `--pqc-only` MUST reject decrypting a mixed classical+PQ container even with a PQ identity.
+    let blocked_out = tmp.path().join("mixed-blocked.bin");
+    let dec_blocked = cmd_in(&home)
+        .args([
+            "decrypt",
+            "--pqc-only",
+            "-i",
+            pq_id.to_str().unwrap(),
+            "-o",
+            blocked_out.to_str().unwrap(),
+            mixed_vcrypt.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!dec_blocked.status.success());
+    assert!(!blocked_out.exists());
+    assert!(String::from_utf8_lossy(&dec_blocked.stderr).contains("PQC_REQUIRED"));
+
+    // Standard decrypt emits MixedClassical advisory note, and --quiet suppresses it.
+    let allowed_out = tmp.path().join("mixed-allowed.bin");
+    let dec_allowed = cmd_in(&home)
+        .args([
+            "decrypt",
+            "-i",
+            pq_id.to_str().unwrap(),
+            "-o",
+            allowed_out.to_str().unwrap(),
+            mixed_vcrypt.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(dec_allowed.status.success());
+    assert_eq!(fs::read(&allowed_out).unwrap(), b"mixed-classical-and-pq");
+    let dec_stderr = String::from_utf8(dec_allowed.stderr).unwrap();
+    assert!(
+        dec_stderr.starts_with("note:") && dec_stderr.contains("ssh-ed25519"),
+        "expected MixedClassical advisory note on decrypt stderr, got: {dec_stderr}"
+    );
+
+    let quiet_inspect = cmd_in(&home)
+        .args(["--quiet", "inspect", mixed_vcrypt.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(quiet_inspect.status.success());
+    assert_eq!(quiet_inspect.stderr, b"");
 }

@@ -14,9 +14,9 @@ use serde::Serialize;
 use vaelcrypt::{
     ARCHIVE_OUTPUT_AVAILABLE, ArchiveOptions, CipherPreference, ContainerFormat, DecryptOptions,
     EncryptOptions, Error, ErrorCode, ExportToAgeOptions, HeaderInspection, Identity, OpenLimits,
-    OpenReport, PassphraseKdf, PqcPolicy, ProgressEvent, PublicMetadata, RecoveryKey, SealReport,
-    SealTarget, SecretBytes, UnlockCredential, ZipExportOptions, ZipHandoff, create_archive,
-    create_encrypted_zip,
+    OpenReport, PassphraseKdf, PqcPolicy, ProgressEvent, PublicMetadata, RecoveryKey, ScryptParams,
+    SealReport, SealTarget, SecretBytes, UnlockCredential, ZipExportOptions, ZipHandoff,
+    create_archive, create_encrypted_zip,
     crypto::{
         DEFAULT_CHUNK_SIZE_BYTES, export_to_age_stream, inspect_stream, open_stream, seal_stream,
     },
@@ -51,6 +51,13 @@ const fn to_cipher_pref(arg: Option<CipherArg>) -> CipherPreference {
         None | Some(CipherArg::Auto) => CipherPreference::Auto,
         Some(CipherArg::Aes256Gcm) => CipherPreference::Aes256Gcm,
         Some(CipherArg::ChaCha20Poly1305) => CipherPreference::ChaCha20Poly1305,
+    }
+}
+
+fn default_passphrase_kdf(format: ContainerFormat) -> PassphraseKdf {
+    match format {
+        ContainerFormat::Age => PassphraseKdf::Scrypt(ScryptParams::default()),
+        _ => PassphraseKdf::default(),
     }
 }
 
@@ -103,7 +110,7 @@ pub(crate) fn run_encrypt(
     if let Some(pw) = &passphrase {
         targets.push(SealTarget::Passphrase {
             passphrase: pw,
-            kdf: PassphraseKdf::default(),
+            kdf: default_passphrase_kdf(format),
         });
     }
     if let Some(rk) = &generated_recovery {
@@ -124,9 +131,9 @@ pub(crate) fn run_encrypt(
     let output = if let Some(path) = &args.output {
         path.clone()
     } else {
-        let ext = match format {
-            ContainerFormat::VcryptV1 => ".vcrypt",
-            ContainerFormat::Age => ".age",
+        let ext = match args.format {
+            FormatArg::Vcrypt => ".vcrypt",
+            FormatArg::Age => ".age",
         };
         default_encrypt_output(&args.input, ext)?
     };
@@ -163,6 +170,7 @@ pub(crate) fn run_encrypt(
                 chunk_size_bytes,
                 public_metadata,
                 pqc,
+                limits: None,
                 known_total_bytes: None,
                 cancel: None,
                 progress,
@@ -232,6 +240,11 @@ fn validate_encrypt_options(args: &EncryptArgs, format: ContainerFormat) -> CliR
                 )
                 .into());
             }
+        }
+        _ => {
+            return Err(
+                Error::new(ErrorCode::UnsupportedFormat, "unsupported container format").into(),
+            );
         }
     }
     Ok(())
@@ -403,6 +416,7 @@ pub(crate) fn run_inspect(args: &InspectArgs, style: TerminalStyle, quiet: bool)
     let format_str = match inspection.format {
         ContainerFormat::VcryptV1 => "vcrypt-v1",
         ContainerFormat::Age => "age",
+        _ => "unknown",
     };
     let pqc_str = match inspection.pqc_assessment {
         vaelcrypt::PqcAssessment::PostQuantum => "post-quantum",
@@ -567,7 +581,7 @@ pub(crate) fn run_export_age(
     if let Some(pw) = &export_pw {
         targets.push(SealTarget::Passphrase {
             passphrase: pw,
-            kdf: PassphraseKdf::default(),
+            kdf: default_passphrase_kdf(ContainerFormat::Age),
         });
     }
 
@@ -652,6 +666,11 @@ pub(crate) fn run_archive(
                 .into());
             }
         }
+        _ => {
+            return Err(
+                Error::new(ErrorCode::UnsupportedFormat, "unsupported container format").into(),
+            );
+        }
     }
 
     let has_recipients = !args.to.is_empty() || !args.list.is_empty();
@@ -676,7 +695,7 @@ pub(crate) fn run_archive(
     if let Some(pw) = &passphrase {
         targets.push(SealTarget::Passphrase {
             passphrase: pw,
-            kdf: PassphraseKdf::default(),
+            kdf: default_passphrase_kdf(format),
         });
     }
     if targets.is_empty() {
@@ -691,7 +710,7 @@ pub(crate) fn run_archive(
     let chunk_size_bytes = args.chunk_size.unwrap_or(DEFAULT_CHUNK_SIZE_BYTES);
     let mut tracker = ProgressTracker::new(style, quiet, no_progress);
     let enabled = tracker.is_enabled();
-    let (publication, seal_report) = {
+    let archive_report = {
         let mut cb = |event: ProgressEvent| tracker.observe(event);
         let progress = enabled.then_some(&mut cb as &mut dyn FnMut(ProgressEvent));
         let opts = ArchiveOptions {
@@ -708,8 +727,8 @@ pub(crate) fn run_archive(
     };
     tracker.clear();
 
-    emit_seal_warning(style, pqc, seal_report.classical_warning.as_ref());
-    report_publication(style, "archive", publication);
+    emit_seal_warning(style, pqc, archive_report.seal.classical_warning.as_ref());
+    report_publication(style, "archive", archive_report.publication);
     Ok(())
 }
 
@@ -768,7 +787,7 @@ pub(crate) fn run_extract(
     };
     tracker.clear();
 
-    let (publication, open_report) = match result {
+    let extract_report = match result {
         Ok(ok) => ok,
         Err(err) => {
             let mapped = owned.map_err(err.into());
@@ -779,8 +798,8 @@ pub(crate) fn run_extract(
         }
     };
 
-    emit_open_advisory(style, pqc, &open_report.pqc);
-    report_publication(style, "archive", publication);
+    emit_open_advisory(style, pqc, &extract_report.open.pqc);
+    report_publication(style, "archive", extract_report.publication);
     Ok(())
 }
 

@@ -23,7 +23,7 @@ use zeroize::Zeroizing;
 use crate::{secure_terminal, theme::TerminalStyle};
 
 const MAX_IDENTITY_FILES: usize = 128;
-const MAX_RECOVERY_KEY_FILE_BYTES: u64 = 4096;
+const MAX_RECOVERY_KEY_FILE_BYTES: usize = 4096;
 
 /// CLI error carrying an optional custom message (for terminal/CLI validation errors not
 /// produced by the `vaelcrypt` library).
@@ -154,22 +154,26 @@ fn ct_eq_slices(a: &[u8], b: &[u8]) -> bool {
 
 /// Reads a `VCR1...` Bech32m recovery key from a bounded text file.
 pub(crate) fn read_recovery_key_file(path: &Path) -> CliResult<RecoveryKey> {
-    let file = File::open(path)?;
-    let mut raw = Zeroizing::new(Vec::new());
-    file.take(MAX_RECOVERY_KEY_FILE_BYTES + 1)
-        .read_to_end(&mut raw)?;
-    if u64::try_from(raw.len()).unwrap_or(u64::MAX) > MAX_RECOVERY_KEY_FILE_BYTES {
+    let mut file = File::open(path)?;
+    let mut raw = Zeroizing::new([0u8; MAX_RECOVERY_KEY_FILE_BYTES + 1]);
+    let mut filled = 0usize;
+    while filled < raw.len() {
+        match file.read(&mut raw[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    if filled > MAX_RECOVERY_KEY_FILE_BYTES {
         return Err(Error::new(
             ErrorCode::LimitExceeded,
             "recovery key file exceeds 4 KiB limit",
         )
         .into());
     }
-    let text = Zeroizing::new(
-        std::str::from_utf8(&raw)
-            .map_err(|_| Error::new(ErrorCode::InvalidInput, "recovery key file is not UTF-8"))?
-            .to_owned(),
-    );
+    let text = std::str::from_utf8(&raw[..filled])
+        .map_err(|_| Error::new(ErrorCode::InvalidInput, "recovery key file is not UTF-8"))?;
     let line = text
         .lines()
         .map(str::trim)
@@ -331,10 +335,9 @@ pub(crate) fn require_confirmation_terminal() -> CliResult<()> {
     Ok(())
 }
 
-/// Displays a forge TOFU pin diff and applies changes only upon explicit `'yes'` confirmation.
-pub(crate) fn review_pins(keybook: &mut Keybook, update: PinUpdate) -> CliResult<()> {
-    let mut stderr = io::stderr().lock();
-    writeln!(stderr, "Account: {}", update.fetched().source())?;
+/// Writes a human-readable forge TOFU pin diff to `out`.
+pub(crate) fn write_pin_diff(out: &mut impl Write, update: &PinUpdate) -> io::Result<()> {
+    writeln!(out, "Account: {}", update.fetched().source())?;
     for key in update.fetched().keys() {
         let mark = if update
             .added()
@@ -345,16 +348,25 @@ pub(crate) fn review_pins(keybook: &mut Keybook, update: PinUpdate) -> CliResult
         } else {
             "="
         };
-        writeln!(stderr, "{mark} {} {}", key.kind(), key.fingerprint())?;
+        writeln!(out, "{mark} {} {}", key.kind(), key.fingerprint())?;
     }
     for key in update.removed() {
-        writeln!(stderr, "- {} {}", key.kind(), key.fingerprint())?;
+        writeln!(out, "- {} {}", key.kind(), key.fingerprint())?;
     }
     for (kind, count) in update.fetched().skipped() {
-        writeln!(stderr, "Skipped {count} unsupported {kind} key(s)")?;
+        writeln!(out, "Skipped {count} unsupported {kind} key(s)")?;
     }
     if !update.changed() {
-        writeln!(stderr, "No changes to trusted pins.")?;
+        writeln!(out, "No changes to trusted pins.")?;
+    }
+    Ok(())
+}
+
+/// Displays a forge TOFU pin diff and applies changes only upon explicit `'yes'` confirmation.
+pub(crate) fn review_pins(keybook: &mut Keybook, update: PinUpdate) -> CliResult<()> {
+    let mut stderr = io::stderr().lock();
+    write_pin_diff(&mut stderr, &update)?;
+    if !update.changed() {
         return Ok(());
     }
     writeln!(

@@ -52,10 +52,17 @@ fn theme_show_set_and_zero_cyan_validation() {
     assert!(show_json.status.success());
     let parsed: serde_json::Value = serde_json::from_slice(&show_json.stdout).unwrap();
     assert_eq!(parsed["mode"], "custom");
+    assert_eq!(parsed["text"], "#dca0ee");
+    assert_eq!(parsed["background"], "#1b1221");
 
-    // Cyan/teal/sky colors MUST be rejected
+    // Cyan/teal/sky colors MUST be rejected and preserve KEYBOOK_E_* code
     let cyan = run_theme(&config, &["theme", "set", "custom", "--text=#00F0F1"]);
     assert!(!cyan.status.success());
+    assert!(
+        String::from_utf8_lossy(&cyan.stderr).contains("KEYBOOK_E_APPEARANCE_INVALID"),
+        "missing KEYBOOK_E_APPEARANCE_INVALID in stderr: {}",
+        String::from_utf8_lossy(&cyan.stderr)
+    );
     let cyan_bg = run_theme(
         &config,
         &[
@@ -67,8 +74,9 @@ fn theme_show_set_and_zero_cyan_validation() {
         ],
     );
     assert!(!cyan_bg.status.success());
+    assert!(String::from_utf8_lossy(&cyan_bg.stderr).contains("KEYBOOK_E_APPEARANCE_INVALID"));
 
-    // Low-contrast pairs MUST be rejected
+    // Low-contrast pairs MUST be rejected with KEYBOOK_E_APPEARANCE_INVALID
     let low_contrast = run_theme(
         &config,
         &[
@@ -80,6 +88,13 @@ fn theme_show_set_and_zero_cyan_validation() {
         ],
     );
     assert!(!low_contrast.status.success());
+    assert!(String::from_utf8_lossy(&low_contrast.stderr).contains("KEYBOOK_E_APPEARANCE_INVALID"));
+
+    // Invalid persisted theme file preserves KEYBOOK_E_APPEARANCE_INVALID on `theme show`
+    fs::write(config.join("vaelcrypt/terminal-theme"), b"custom #00F0F1\n").unwrap();
+    let bad_show = run_theme(&config, &["theme", "show"]);
+    assert!(!bad_show.status.success());
+    assert!(String::from_utf8_lossy(&bad_show.stderr).contains("KEYBOOK_E_APPEARANCE_INVALID"));
 }
 
 #[test]
