@@ -21,6 +21,8 @@ directories.workspace = true
 unicode-normalization.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["fs", "process"] }
