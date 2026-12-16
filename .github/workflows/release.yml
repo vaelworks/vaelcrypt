@@ -1,0 +1,486 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        type: string
+        description: Optional tag name (e.g. v0.0.0-alpha.0) to verify during dry-run dispatch
+        default: ""
+      dry_run:
+        type: boolean
+        description: Safe rehearsal mode (build, package, and smoke-test without publishing)
+        default: true
+      target:
+        type: choice
+        description: Target lane to build (all, or a single release target)
+        default: all
+        options:
+          - all
+          - linux-amd64-glibc
+          - linux-arm64-glibc
+          - macos-arm64
+          - macos-amd64
+          - windows-amd64
+      log_level:
+        type: choice
+        description: Diagnostic verbosity
+        default: normal
+        options:
+          - normal
+          - verbose
+          - trace
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: "1"
+  RUSTDOCFLAGS: "-D warnings"
+
+jobs:
+  prepare:
+    name: Verify tag, version & installers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      tag_oid: ${{ steps.meta.outputs.tag_oid }}
+      source_date_epoch: ${{ steps.meta.outputs.source_date_epoch }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify Rust toolchain, tag ancestry, and workspace version
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          DISPATCH_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          expected_rust="$(tr -d '\r' < rust-toolchain.toml | sed -n 's/^channel = "\(.*\)"$/\1/p')"
+          actual_rust="$(rustc --version --verbose | tr -d '\r' | sed -n 's/^release: //p')"
+          test "$actual_rust" = "$expected_rust"
+
+          pkg_version="$(cargo metadata --format-version 1 --no-deps --locked | python3 -c '
+          import json, sys
+          meta = json.load(sys.stdin)
+          for pkg in meta["packages"]:
+              if pkg["name"] == "vaelcrypt-cli":
+                  print(pkg["version"])
+                  sys.exit(0)
+          sys.exit("vaelcrypt-cli not found in cargo metadata")
+          ')"
+
+          tag_oid=""
+          if [ "$EVENT_NAME" = "push" ]; then
+            tag="$REF_NAME"
+            test "$(git cat-file -t "$tag")" = "tag"
+            local_oid="$(git rev-parse "refs/tags/$tag")"
+            remote_oid="$(git ls-remote origin "refs/tags/$tag" | awk '{print $1}')"
+            test -n "$remote_oid" && test "$local_oid" = "$remote_oid"
+            test "$(git rev-parse "${tag}^{commit}")" = "$GITHUB_SHA"
+            if git show-ref --verify --quiet refs/remotes/origin/dev && git merge-base --is-ancestor "${tag}^{commit}" origin/dev; then
+              :
+            elif git show-ref --verify --quiet refs/remotes/origin/main && git merge-base --is-ancestor "${tag}^{commit}" origin/main; then
+              :
+            else
+              echo "::error::tag $tag commit is not an ancestor of origin/dev or origin/main" >&2
+              exit 1
+            fi
+            if [ "${tag#v}" != "$pkg_version" ]; then
+              echo "::error::tag $tag does not match Cargo.toml workspace version v${pkg_version}" >&2
+              exit 1
+            fi
+            tag_oid="$local_oid"
+            ver="${tag#v}"
+            sde="$(git log -1 --format=%ct "${tag}^{commit}")"
+          else
+            if [ -n "$DISPATCH_TAG" ]; then
+              if [ "${DISPATCH_TAG#v}" != "$pkg_version" ]; then
+                echo "::error::dispatched tag $DISPATCH_TAG does not match Cargo.toml workspace version v${pkg_version}" >&2
+                exit 1
+              fi
+              tag="$DISPATCH_TAG"
+            else
+              tag="v${pkg_version}"
+            fi
+            ver="$pkg_version"
+            sde="$(git log -1 --format=%ct HEAD)"
+          fi
+
+          is_prerelease="false"
+          case "$ver" in
+            *-*) is_prerelease="true" ;;
+          esac
+
+          {
+            printf 'version=%s\n' "$ver"
+            printf 'tag=%s\n' "$tag"
+            printf 'tag_oid=%s\n' "$tag_oid"
+            printf 'source_date_epoch=%s\n' "$sde"
+            printf 'is_prerelease=%s\n' "$is_prerelease"
+          } >> "$GITHUB_OUTPUT"
+      - name: Verify cross-platform installers offline
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n eng/installers/install.sh
+          bash eng/installers/install.sh --self-test
+          bash eng/installers/install.sh --check
+          if command -v pwsh >/dev/null 2>&1; then
+            pwsh -NoProfile -File eng/installers/install.ps1 -SelfTest
+            pwsh -NoProfile -File eng/installers/install.ps1 -Check
+          fi
+
+  build:
+    name: Build & smoke-test (${{ matrix.label }})
+    needs: [prepare]
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      (github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == matrix.label)
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-amd64-glibc
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            ext: tar.gz
+            bin: vcrypt
+          - label: linux-arm64-glibc
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            ext: tar.gz
+            bin: vcrypt
+          - label: macos-arm64
+            os: macos-15
+            target: aarch64-apple-darwin
+            ext: tar.gz
+            bin: vcrypt
+          - label: macos-amd64
+            os: macos-15-intel
+            target: x86_64-apple-darwin
+            ext: tar.gz
+            bin: vcrypt
+          - label: windows-amd64
+            os: windows-2025
+            target: x86_64-pc-windows-msvc
+            ext: zip
+            bin: vcrypt.exe
+    env:
+      LOG_LEVEL: ${{ inputs.log_level }}
+      VER: ${{ needs.prepare.outputs.version }}
+      SOURCE_DATE_EPOCH: ${{ needs.prepare.outputs.source_date_epoch }}
+      EXPECTED_TARGET: ${{ matrix.target }}
+      RELEASE_LABEL: ${{ matrix.label }}
+      ARCHIVE_EXT: ${{ matrix.ext }}
+      BIN_NAME: ${{ matrix.bin }}
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        if: runner.os == 'Linux'
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          ref: ${{ needs.prepare.outputs.tag_oid || github.sha }}
+      - name: Diagnostics (verbose/trace or runner.debug only, no secrets)
+        shell: bash
+        env:
+          RUNNER_DEBUG: ${{ runner.debug }}
+        run: |
+          set -euo pipefail
+          if [ "$LOG_LEVEL" = "verbose" ] || [ "$LOG_LEVEL" = "trace" ] || [ "$RUNNER_DEBUG" = "1" ]; then
+            if [ "$LOG_LEVEL" = "trace" ]; then
+              echo "RUST_LOG=trace" >> "$GITHUB_ENV"
+              set -x
+            else
+              echo "RUST_LOG=debug" >> "$GITHUB_ENV"
+            fi
+            echo "RUST_BACKTRACE=full" >> "$GITHUB_ENV"
+            echo "CARGO_LOG=debug" >> "$GITHUB_ENV"
+            rustc --version || true
+            cargo --version || true
+            df -h . || true
+          fi
+      - name: Select and verify native Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf 'Runner image: %s %s\n' "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
+          case "${RUSTFLAGS:-}" in
+            *target-cpu=native*)
+              echo "::error::RUSTFLAGS must never set target-cpu=native on release builds" >&2
+              exit 1 ;;
+          esac
+          rustup show
+          rustc_info="$(rustc --version --verbose | tr -d '\r')"
+          printf '%s\n' "$rustc_info"
+          expected_rust="$(tr -d '\r' < rust-toolchain.toml | sed -n 's/^channel = "\(.*\)"$/\1/p')"
+          test "$(sed -n 's/^release: //p' <<< "$rustc_info")" = "$expected_rust"
+          test "$(sed -n 's/^host: //p' <<< "$rustc_info")" = "$EXPECTED_TARGET"
+      - name: Build portable release binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --target "$EXPECTED_TARGET" -p vaelcrypt-cli --bin vcrypt
+      - name: Verify Windows executable subsystem
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          llvm-readobj --version
+          bash eng/scripts/windows-subsystems.sh "target/${EXPECTED_TARGET}/release/vcrypt.exe"
+      - name: Package release archive (.tar.gz)
+        if: matrix.ext == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="vcrypt-${VER}-${RELEASE_LABEL}.tar.gz"
+          rm -rf stage dist
+          mkdir -p stage dist
+          cp "target/${EXPECTED_TARGET}/release/${BIN_NAME}" "stage/${BIN_NAME}"
+          chmod 0755 "stage/${BIN_NAME}"
+          cp LICENSE README.md stage/
+          chmod 0644 stage/LICENSE stage/README.md
+          tar -C stage -czf "dist/${archive}" "${BIN_NAME}" LICENSE README.md
+      - name: Package release archive (.zip)
+        if: matrix.ext == 'zip'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $Archive = "vcrypt-$env:VER-$env:RELEASE_LABEL.zip"
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue stage, dist
+          New-Item -ItemType Directory -Force -Path stage, dist | Out-Null
+          Copy-Item -LiteralPath "target/$env:EXPECTED_TARGET/release/$env:BIN_NAME" -Destination "stage/$env:BIN_NAME"
+          Copy-Item -LiteralPath LICENSE -Destination stage/LICENSE
+          Copy-Item -LiteralPath README.md -Destination stage/README.md
+          Add-Type -AssemblyName System.IO.Compression
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $ZipPath = [IO.Path]::GetFullPath("dist/$Archive")
+          $Zip = [IO.Compression.ZipFile]::Open($ZipPath, [IO.Compression.ZipArchiveMode]::Create)
+          try {
+            foreach ($Name in @($env:BIN_NAME, 'LICENSE', 'README.md')) {
+              [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($Zip, [IO.Path]::GetFullPath("stage/$Name"), $Name)
+            }
+          } finally {
+            $Zip.Dispose()
+          }
+      - name: Smoke-test packaged binary and installers
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="dist/vcrypt-${VER}-${RELEASE_LABEL}.${ARCHIVE_EXT}"
+          smoke_dir="$(mktemp -d)"
+          trap 'rm -rf "$smoke_dir"' EXIT
+
+          if [ "$ARCHIVE_EXT" = "zip" ]; then
+            unzip -q "$archive" -d "$smoke_dir"
+          else
+            tar -tzPf "$archive"
+            tar -xzf "$archive" -C "$smoke_dir"
+          fi
+
+          test -f "$smoke_dir/LICENSE"
+          test -f "$smoke_dir/README.md"
+          test -x "$smoke_dir/$BIN_NAME" || test -f "$smoke_dir/$BIN_NAME"
+
+          actual_ver="$("$smoke_dir/$BIN_NAME" --version | tr -d '\r')"
+          printf 'Packaged binary version: %s\n' "$actual_ver"
+          test "$actual_ver" = "vcrypt ${VER}"
+
+          "$smoke_dir/$BIN_NAME" key generate age -o "$smoke_dir/key.txt"
+          pub="$("$smoke_dir/$BIN_NAME" key public "$smoke_dir/key.txt" | tr -d '\r')"
+          printf 'vaelcrypt-release-smoke-%s\n' "$RELEASE_LABEL" > "$smoke_dir/plain.txt"
+          "$smoke_dir/$BIN_NAME" --db "$smoke_dir/keybook.db" --no-progress --quiet \
+            encrypt --no-self --to "$pub" -o "$smoke_dir/cipher.vcrypt" "$smoke_dir/plain.txt"
+          "$smoke_dir/$BIN_NAME" --db "$smoke_dir/keybook.db" --no-progress --quiet \
+            decrypt -i "$smoke_dir/key.txt" -o "$smoke_dir/roundtrip.txt" "$smoke_dir/cipher.vcrypt"
+          cmp -s "$smoke_dir/plain.txt" "$smoke_dir/roundtrip.txt"
+
+          bash eng/installers/install.sh --self-test
+          VCRYPT_VERSION="$VER" bash eng/installers/install.sh --check
+      - name: Run PowerShell installer self-test on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pwsh -NoProfile -File eng/installers/install.ps1 -SelfTest
+          $env:VCRYPT_VERSION = $env:VER
+          pwsh -NoProfile -File eng/installers/install.ps1 -Check
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vcrypt-dist-${{ matrix.label }}
+          path: dist/*
+          if-no-files-found: error
+
+  stage:
+    name: Assemble checksums & release bundle
+    needs: [prepare, build]
+    if: always() && needs.prepare.result == 'success' && needs.build.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      VER: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          ref: ${{ needs.prepare.outputs.tag_oid || github.sha }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: vcrypt-dist-*
+          path: release
+          merge-multiple: true
+      - name: Stage installers, latest pointer, and SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp eng/installers/install.sh release/install.sh
+          cp eng/installers/install.ps1 release/install.ps1
+          chmod 0755 release/install.sh
+          printf 'v%s\n' "$VER" > release/latest.txt
+          (
+            cd release
+            find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' \
+              | LC_ALL=C sort | xargs sha256sum > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+          ls -lh release
+          cat release/SHA256SUMS.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vcrypt-release-bundle
+          path: release/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [prepare, stage]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      actions: read
+    env:
+      VER: ${{ needs.prepare.outputs.version }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      EXPECTED_TAG_OID: ${{ needs.prepare.outputs.tag_oid }}
+      IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          ref: ${{ needs.prepare.outputs.tag_oid }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vcrypt-release-bundle
+          path: release
+      - name: Re-verify remote tag identity and staged checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          remote_oid="$(git ls-remote "https://github.com/${GH_REPO}.git" "refs/tags/${TAG}" | awk '{print $1}')"
+          test -n "$remote_oid" && test "$remote_oid" = "$EXPECTED_TAG_OID"
+          (cd release && sha256sum -c SHA256SUMS.txt)
+      - name: Attest build provenance for release archives and installers
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            release/vcrypt-*.tar.gz
+            release/vcrypt-*.zip
+            release/install.sh
+            release/install.ps1
+            release/latest.txt
+            release/SHA256SUMS.txt
+      - name: Extract release notes and create draft GitHub Release
+        shell: bash
+        run: |
+          set -euo pipefail
+          notes_file="$(mktemp)"
+          trap 'rm -f "$notes_file"' EXIT
+          python3 - "$VER" "$TAG" > "$notes_file" <<'PY'
+          import re, sys
+          version, tag = sys.argv[1], sys.argv[2]
+          with open("CHANGELOG.md", "r", encoding="utf-8") as f:
+              text = f.read()
+          pattern = rf"(?ms)^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)"
+          m = re.search(pattern, text)
+          notes = m.group(1).strip() if m else f"Release `{tag}`."
+          print(notes)
+          PY
+          if existing_draft="$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            if [ "$existing_draft" = "false" ]; then
+              echo "error: release $TAG is already published; refusing to mutate" >&2
+              exit 1
+            fi
+            test "$existing_draft" = "true"
+            gh release upload "$TAG" release/* --clobber
+          else
+            flags=(--draft --verify-tag --notes-file "$notes_file")
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              flags+=(--prerelease)
+            fi
+            gh release create "$TAG" release/* "${flags[@]}"
+          fi
+      - name: Verify uploaded release assets and attestations
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf verify
+          mkdir -p verify
+          gh release download "$TAG" --dir verify
+          diff <(cd release && ls -1 | LC_ALL=C sort) <(cd verify && ls -1 | LC_ALL=C sort)
+          for f in release/*; do
+            name="$(basename "$f")"
+            cmp -s "release/$name" "verify/$name"
+          done
+          (cd verify && sha256sum -c SHA256SUMS.txt)
+          test "$(cat verify/latest.txt)" = "$TAG"
+          for f in verify/vcrypt-*.tar.gz verify/vcrypt-*.zip verify/install.sh verify/install.ps1 verify/latest.txt verify/SHA256SUMS.txt; do
+            gh attestation verify "$f" --repo "$GH_REPO"
+          done
+      - name: Promote draft GitHub Release
+        shell: bash
+        run: |
+          set -euo pipefail
+          remote_oid="$(git ls-remote "https://github.com/${GH_REPO}.git" "refs/tags/${TAG}" | awk '{print $1}')"
+          test -n "$remote_oid" && test "$remote_oid" = "$EXPECTED_TAG_OID"
+          gh release edit "$TAG" --draft=false
