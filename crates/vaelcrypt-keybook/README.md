@@ -17,12 +17,13 @@ use vaelcrypt_keybook::{
 };
 
 let dir = tempfile::tempdir()?;
+let root = dir.path().canonicalize()?;
 # #[cfg(unix)]
 # {
 #     use std::os::unix::fs::PermissionsExt as _;
-#     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+#     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
 # }
-let db_path = dir.path().join("keybook.sqlite3");
+let db_path = root.join("keybook.sqlite3");
 
 let alice_key = generate_key(KeyGenKind::AgePq)?;
 let mut book = Keybook::open(&db_path)?;
