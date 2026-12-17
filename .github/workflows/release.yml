@@ -294,7 +294,13 @@ jobs:
           trap 'rm -rf "$smoke_dir"' EXIT
 
           if [ "$ARCHIVE_EXT" = "zip" ]; then
-            unzip -q "$archive" -d "$smoke_dir"
+            if command -v unzip >/dev/null 2>&1; then
+              unzip -q "$archive" -d "$smoke_dir"
+            else
+              ARCHIVE_WIN="$(cygpath -w "$archive")" \
+              SMOKE_DIR_WIN="$(cygpath -w "$smoke_dir")" \
+              pwsh -NoProfile -Command 'Expand-Archive -LiteralPath $env:ARCHIVE_WIN -DestinationPath $env:SMOKE_DIR_WIN -Force'
+            fi
           else
             tar -tzf "$archive"
             tar -xzf "$archive" -C "$smoke_dir"
