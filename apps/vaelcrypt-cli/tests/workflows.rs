@@ -400,7 +400,7 @@ fn key_and_list_crud_and_resolve_with_group_alias() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().join("home");
     fs::create_dir_all(&home).unwrap();
-    let db = tmp.path().join("keybook.sqlite3");
+    let db = tmp.path().canonicalize().unwrap().join("keybook.sqlite3");
     let db_str = db.to_str().unwrap();
 
     let (_, alice_pq) = generate_pq_identity(&home, tmp.path(), "alice.key");
@@ -732,7 +732,7 @@ IkIsGSBwty6h0cBQ==
     assert!(ssh_pub.trim().starts_with("ssh-ed25519 "));
 
     // `--preview` is rejected on local `key add <name> <key>`.
-    let db = tmp.path().join("preview.sqlite3");
+    let db = tmp.path().canonicalize().unwrap().join("preview.sqlite3");
     let bad_preview = run_vcrypt(
         &home,
         &[

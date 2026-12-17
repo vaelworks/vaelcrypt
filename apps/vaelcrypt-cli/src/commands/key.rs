@@ -423,12 +423,13 @@ mod tests {
     #[test]
     fn pin_preview_json_and_diff_do_not_mutate_keybook() {
         let dir = tempfile::tempdir().unwrap();
+        let dir_path = dir.path().canonicalize().unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::set_permissions(&dir_path, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let db = dir.path().join("kb.sqlite3");
+        let db = dir_path.join("kb.sqlite3");
         let book = Keybook::open(&db).unwrap();
 
         let key = generate_key(KeyGenKind::AgePq).unwrap();
