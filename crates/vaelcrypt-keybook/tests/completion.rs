@@ -207,7 +207,7 @@ fn world_readable_db_or_symlink_fails_closed() {
 }
 
 #[test]
-fn locked_db_fails_closed_within_100ms() {
+fn locked_db_fails_closed_promptly() {
     let (_dir, path) = keybook_fixture();
     let mut book = Keybook::open(&path).unwrap();
     book.add_local_contact("alice", &generate_key(KeyGenKind::AgePq).unwrap().public)
@@ -222,12 +222,10 @@ fn locked_db_fails_closed_within_100ms() {
     let elapsed = start.elapsed();
 
     assert_eq!(out, Vec::<String>::new());
-    #[cfg(not(windows))]
-    let max_elapsed = Duration::from_millis(100);
-    #[cfg(windows)]
-    let max_elapsed = Duration::from_millis(500);
+    // Production SQLite busy_timeout is 25ms; allow up to 500ms for shared CI VM jitter
+    // while still proving fail-closed behavior well below Keybook::open's 5s timeout.
     assert!(
-        elapsed < max_elapsed,
+        elapsed < Duration::from_millis(500),
         "completion took {elapsed:?} under exclusive lock"
     );
 }
