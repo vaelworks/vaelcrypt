@@ -290,7 +290,7 @@ jobs:
         run: |
           set -euo pipefail
           archive="dist/vcrypt-${VER}-${RELEASE_LABEL}.${ARCHIVE_EXT}"
-          smoke_dir="$(mktemp -d)"
+          smoke_dir="$(cd "$(mktemp -d)" && pwd -P)"
           trap 'rm -rf "$smoke_dir"' EXIT
 
           if [ "$ARCHIVE_EXT" = "zip" ]; then
