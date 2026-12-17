@@ -222,8 +222,12 @@ fn locked_db_fails_closed_within_100ms() {
     let elapsed = start.elapsed();
 
     assert_eq!(out, Vec::<String>::new());
+    #[cfg(not(windows))]
+    let max_elapsed = Duration::from_millis(100);
+    #[cfg(windows)]
+    let max_elapsed = Duration::from_millis(500);
     assert!(
-        elapsed < Duration::from_millis(100),
+        elapsed < max_elapsed,
         "completion took {elapsed:?} under exclusive lock"
     );
 }

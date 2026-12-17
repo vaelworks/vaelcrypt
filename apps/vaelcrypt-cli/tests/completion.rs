@@ -155,6 +155,7 @@ fn internal_complete_returns_readonly_candidates_and_never_creates_missing_db() 
         use std::os::unix::fs::PermissionsExt as _;
         fs::set_permissions(&db_dir, fs::Permissions::from_mode(0o700)).unwrap();
     }
+    let db_dir = db_dir.canonicalize().unwrap();
     let db = db_dir.join("comp.sqlite3");
     let db_str = db.to_str().unwrap();
     let pubkey = if vaelcrypt::PRIVATE_OUTPUT_AVAILABLE {
@@ -254,6 +255,7 @@ fn internal_complete_returns_readonly_candidates_and_never_creates_missing_db() 
         use std::os::unix::fs::PermissionsExt as _;
         fs::set_permissions(&spaced_dir, fs::Permissions::from_mode(0o700)).unwrap();
     }
+    let spaced_dir = spaced_dir.canonicalize().unwrap();
     let spaced_db = spaced_dir.join("spaced keybook.sqlite3");
     let spaced_db_str = spaced_db.to_str().unwrap();
     assert!(
