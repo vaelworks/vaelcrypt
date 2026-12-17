@@ -794,7 +794,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-crypto-aescbc"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 dependencies = [
  "aes",
  "cbc",
@@ -808,7 +808,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-crypto-aesgcm"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 dependencies = [
  "aes-gcm",
  "getrandom",
@@ -820,7 +820,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-crypto-file"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -1447,7 +1447,7 @@ dependencies = [
 
 [[package]]
 name = "vaelcrypt-archive"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 dependencies = [
  "base64",
  "getrandom",

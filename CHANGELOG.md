@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.0-alpha.1] - 2026-12-17
+
+### Added
+
+- First published cross-platform prerelease (`linux-amd64-glibc`, `linux-arm64-glibc`, `macos-arm64`, `macos-amd64`, `windows-amd64`) with `SHA256SUMS.txt`, `install.sh` / `install.ps1`, and GitHub build provenance attestations — shipping everything introduced in `0.0.0-alpha.0` (`.vcrypt` v1 256-bit DEK chunked AEAD, `neotales-age 0.1.0` PQ `age1pq1...` default & classical SSH/age HNDL warnings, shared polyglot `neotales-crypto-{file,aesgcm,aescbc}` crates, `vaelcrypt-keybook` contacts/`@list` groups & dynamic 5-shell tab completion, foreground-safe zero-cyan progress bar; see `[0.0.0-alpha.0]` below for the full changelog).
+
+### Fixed
+
+- Unpack `windows-amd64` release `.zip` with `pwsh Expand-Archive` when `unzip` is unavailable in Git Bash (`97c66b6`).
+
 ## [0.0.0-alpha.0] - 2026-12-16
 
 ### Added
